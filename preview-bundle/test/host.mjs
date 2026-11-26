@@ -1,0 +1,613 @@
+/**
+ * 宿主侧测试（不需要 DSH、不装插件）：`node test/host.mjs`
+ *
+ * 做法：
+ * 1. 起一个本地静态 dev server（等价于 `python -m http.server`），带 HTML/CSS/PNG/大文件/gzip/
+ *    自带 XFO+CSP/慢响应/302 这些上游客厅。
+ * 2. 起一个「宿主 emulator」：它按 `dsh-host-webserver@0.2.2-rc.5` 的匹配顺序
+ *    （exact → 最长 prefix → fallback）把请求交给 `apply(ctx)` 里注册的 handler，
+ *    并在 `/api/mobile/v1/sessions` 上扮演移动插件的凭据 oracle。
+ * 3. 用真实 HTTP 打这个 emulator，逐条断言。
+ *
+ * 没有任何测试框架，只用 node:assert。
+ */
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import { gzipSync } from 'node:zlib'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import path from 'node:path'
+
+import { apply } from '../index.js'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const PKG = JSON.parse(await readFile(path.join(HERE, '..', 'package.json'), 'utf8'))
+
+let passed = 0
+let failed = 0
+
+function check(label, fn) {
+  try {
+    fn()
+    passed += 1
+    console.log(`PASS  ${label}`)
+  } catch (error) {
+    failed += 1
+    console.log(`FAIL  ${label}`)
+    console.log(`      ${String(error && error.message || error).split('\n').join('\n      ')}`)
+  }
+}
+
+async function checkAsync(label, fn) {
+  try {
+    await fn()
+    passed += 1
+    console.log(`PASS  ${label}`)
+  } catch (error) {
+    failed += 1
+    console.log(`FAIL  ${label}`)
+    console.log(`      ${String(error && error.message || error).split('\n').join('\n      ')}`)
+  }
+}
+
+/* ------------------------------------------------------------------ 小工具 */
+
+function request(url, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url)
+    const req = http.request({
+      host: target.hostname,
+      port: target.port,
+      path: target.pathname + target.search,
+      method,
+      headers,
+    }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks),
+      }))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    if (body !== undefined) req.write(body)
+    req.end()
+  })
+}
+
+const text = (res) => res.body.toString('utf8')
+const json = (res) => {
+  try {
+    return JSON.parse(text(res))
+  } catch {
+    throw new Error(`不是 JSON（HTTP ${res.status}）：${text(res).slice(0, 120)}`)
+  }
+}
+
+function listen(server) {
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)))
+}
+
+/* ------------------------------------------------------- 上游 dev server */
+
+const INDEX_HTML = [
+  '<!doctype html>',
+  '<html><head><meta charset="utf-8"><title>dev</title>',
+  '<link rel="stylesheet" href="style.css"></head>',
+  '<body><h1>hello preview</h1><img src="pic.png"></body></html>',
+].join('\n')
+
+const PNG = Buffer.from(
+  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000154a24f5f0000000049454e44ae426082',
+  'hex',
+)
+const BIG = Buffer.alloc(3 * 1024 * 1024)
+for (let i = 0; i < BIG.length; i += 1) BIG[i] = i % 251
+
+async function startUpstream() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://upstream')
+    const pathname = url.pathname
+
+    if (pathname === '/echo' || pathname.startsWith('/echo/')) {
+      const payload = JSON.stringify({ url: req.url, method: req.method, headers: req.headers })
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) })
+      res.end(payload)
+      return
+    }
+    if (pathname === '/' || pathname === '/index.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': String(Buffer.byteLength(INDEX_HTML)) })
+      res.end(INDEX_HTML)
+      return
+    }
+    if (pathname === '/no-head.html') {
+      const body = '<p>片段，没有 head</p>'
+      res.writeHead(200, { 'content-type': 'text/html', 'content-length': String(Buffer.byteLength(body)) })
+      res.end(body)
+      return
+    }
+    if (pathname === '/style.css') {
+      const body = 'body{background:#000;color:#fff}'
+      res.writeHead(200, { 'content-type': 'text/css', 'content-length': String(Buffer.byteLength(body)) })
+      res.end(body)
+      return
+    }
+    if (pathname === '/pic.png') {
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': String(PNG.length) })
+      res.end(PNG)
+      return
+    }
+    if (pathname === '/big.bin') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(BIG.length) })
+      res.end(BIG)
+      return
+    }
+    if (pathname === '/missing') {
+      const body = '<h1>404 from dev server</h1>'
+      res.writeHead(404, { 'content-type': 'text/html', 'content-length': String(Buffer.byteLength(body)) })
+      res.end(body)
+      return
+    }
+    if (pathname === '/boom') {
+      res.writeHead(500, { 'content-type': 'text/plain' })
+      res.end('boom')
+      return
+    }
+    if (pathname === '/headers.html') {
+      const body = '<html><head><title>x</title></head><body>locked</body></html>'
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': String(Buffer.byteLength(body)),
+        'x-frame-options': 'DENY',
+        'content-security-policy': "frame-ancestors 'none'",
+        'set-cookie': ['sid=abc; Path=/; HttpOnly', 'theme=dark; Path=/; Max-Age=60'],
+      })
+      res.end(body)
+      return
+    }
+    if (pathname === '/gzip.html') {
+      // 故意无视 accept-encoding 一律 gzip：验证「连 content-encoding 一起解掉再注入」。
+      const body = gzipSync(Buffer.from('<html><head><title>gz</title></head><body>gzip 页面</body></html>'))
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-encoding': 'gzip',
+        'content-length': String(body.length),
+      })
+      res.end(body)
+      return
+    }
+    if (pathname === '/slow') {
+      setTimeout(() => {
+        const body = '<html><head></head><body>slow</body></html>'
+        res.writeHead(200, { 'content-type': 'text/html', 'content-length': String(Buffer.byteLength(body)) })
+        res.end(body)
+      }, 400)
+      return
+    }
+    if (pathname === '/redirect') {
+      res.writeHead(302, { location: '/login' })
+      res.end()
+      return
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.end('upstream 404')
+  })
+  const port = await listen(server)
+  return { server, port }
+}
+
+/* --------------------------------------------------------- 宿主 emulator */
+
+/**
+ * 按 dsh-host-webserver 0.2.2-rc.5 的 `match()`（src/index.ts:654）实现：
+ * exact 先查，再遍历 prefix 取最长，最后 fallback（这里没有 fallback，回 404）。
+ */
+async function startHost({ logger } = {}) {
+  const exact = new Map()
+  const prefixes = new Map()
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://x').pathname
+    let route = exact.get(pathname)
+    if (!route) {
+      let best = null
+      for (const [prefix, candidate] of prefixes) {
+        if (pathname !== prefix && !pathname.startsWith(`${prefix}/`)) continue
+        if (best === null || prefix.length > best.prefix.length) best = { prefix, route: candidate }
+      }
+      route = best && best.route
+    }
+    if (!route) {
+      res.writeHead(404, { 'content-type': 'text/plain' })
+      res.end('not found')
+      return
+    }
+    Promise.resolve()
+      .then(() => route.handler(req, res))
+      .catch(() => {
+        if (!res.headersSent) {
+          res.writeHead(400)
+          res.end()
+        } else res.destroy()
+      })
+  })
+
+  const port = await listen(server)
+  const registered = []
+
+  const webServer = {
+    port,
+    host: '127.0.0.1',
+    protocol: 'http:',
+    register(route) {
+      const table = route.kind === 'exact' ? exact : prefixes
+      if (table.has(route.path)) throw new Error(`webserver: duplicate ${route.kind} route "${route.path}"`)
+      table.set(route.path, route)
+      registered.push(`${route.kind}:${route.path}`)
+      return () => table.delete(route.path)
+    },
+  }
+
+  const disposers = []
+  const ctx = {
+    webServer,
+    logger: logger || { info() {}, warn() {}, error() {} },
+    effect(fn) {
+      const disposer = fn()
+      if (typeof disposer === 'function') disposers.push(disposer)
+      return disposer
+    },
+  }
+
+  /** 移动插件的凭据 oracle：`/api/mobile/v1/sessions`。 */
+  const oracle = (req, res) => {
+    const auth = String(req.headers.authorization || '')
+    const device = String(req.headers['x-dsh-device-credential'] || '')
+    if (auth === 'Bearer good-token' || device === 'good-cred') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true,"sessions":[]}')
+    } else if (auth === 'Bearer viewless') {
+      res.writeHead(403, { 'content-type': 'application/json' })
+      res.end('{"ok":false,"error":{"code":"permission-denied"}}')
+    } else {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      res.end('{"ok":false,"error":{"code":"unauthorized"}}')
+    }
+  }
+  exact.set('/api/mobile/v1/sessions', { kind: 'exact', path: '/api/mobile/v1/sessions', handler: oracle })
+
+  return {
+    port,
+    ctx,
+    registered,
+    base: `http://127.0.0.1:${port}`,
+    close() {
+      for (const dispose of disposers) {
+        try { dispose() } catch {}
+      }
+      return new Promise((resolve) => server.close(resolve))
+    },
+  }
+}
+
+async function bootGateway(upstreamPort, config = {}) {
+  const warnings = []
+  const host = await startHost({ logger: { info() {}, warn: (...args) => warnings.push(args.join(' ')), error() {} } })
+  const gateway = await apply(host.ctx, { upstreamTimeoutMs: 5000, ...config })
+  return { host, gateway, warnings }
+}
+
+async function issueTicket(host, port, { token = 'good-token' } = {}) {
+  const res = await request(`${host.base}/api/mobile/v1/preview-ticket`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ port }),
+  })
+  return res
+}
+
+function previewUrl(host, ticket, rest = '/') {
+  return `${host.base}/api/mobile/v1/preview/${ticket}${rest}`
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/* -------------------------------------------------------------------- 主流程 */
+
+const upstream = await startUpstream()
+const { port: upPort } = upstream
+
+console.log(`# 上游 dev server: 127.0.0.1:${upPort}`)
+
+/* ── 场景 A：默认配置 ─────────────────────────────────────────────── */
+console.log('\n# A. 默认配置（requireCredential: true，ticket 60s / 500 次）')
+const A = await bootGateway(upPort)
+check('两条路由都挂上了（exact + prefix）', () => {
+  assert.deepEqual(A.host.registered, [
+    'exact:/api/mobile/v1/preview-ticket',
+    'prefix:/api/mobile/v1/preview',
+  ])
+})
+
+const health = await request(`${A.host.base}/api/mobile/v1/preview/health`)
+check('health 200 且不需要 ticket', () => {
+  assert.equal(health.status, 200)
+  const payload = json(health)
+  assert.equal(payload.ok, true)
+  assert.equal(payload.version, PKG.version)
+  assert.equal(payload.ticketTtlSec, 60)
+  assert.equal(payload.ticketReuseLimit, 500)
+  assert.equal(payload.requireCredential, true)
+  assert.ok(payload.blockedPorts.includes(6379), '黑名单应含 6379')
+  assert.ok(payload.blockedPorts.includes(A.host.port), '黑名单应含 DSH 自己的 web 端口')
+})
+
+const noCred = await request(`${A.host.base}/api/mobile/v1/preview-ticket`, {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ port: upPort }),
+})
+check('无凭据发 ticket → 401 unauthorized', () => {
+  assert.equal(noCred.status, 401)
+  assert.equal(json(noCred).error.code, 'unauthorized')
+})
+
+const badCred = await issueTicket(A.host, upPort, { token: 'wrong-token' })
+check('凭据无效 → 401', () => assert.equal(badCred.status, 401))
+
+const viewless = await issueTicket(A.host, upPort, { token: 'viewless' })
+check('凭据有效但无权限 → 403 permission-denied', () => {
+  assert.equal(viewless.status, 403)
+  assert.equal(json(viewless).error.code, 'permission-denied')
+})
+
+const ticketRes = await issueTicket(A.host, upPort)
+const ticketBody = json(ticketRes)
+check('有效凭据发 ticket → 200 {ticket, expiresIn: 60}', () => {
+  assert.equal(ticketRes.status, 200)
+  assert.equal(ticketBody.ok, true)
+  assert.match(ticketBody.ticket, /^[0-9a-f-]{36}$/)
+  assert.equal(ticketBody.port, upPort)
+  assert.equal(ticketBody.expiresIn, 60)
+  assert.equal(ticketBody.path, `/api/mobile/v1/preview/${ticketBody.ticket}/`)
+})
+const ticket = ticketBody.ticket
+
+// 子资源复用：同一张 ticket 连续拉多个资源（这就是「一次性」改成「复用 N 次」的原因）
+const subresources = ['/', '/style.css', '/pic.png', '/big.bin', '/']
+const subResults = []
+for (const rest of subresources) subResults.push(await request(previewUrl(A.host, ticket, rest)))
+check('同一 ticket 连续 5 个子资源请求全部 200（复用语义）', () => {
+  assert.deepEqual(subResults.map((r) => r.status), [200, 200, 200, 200, 200])
+})
+
+const page = await request(previewUrl(A.host, ticket, '/'))
+check('HTML 在 <head> 后注入 <base href="/api/mobile/v1/preview/<ticket>/">', () => {
+  assert.equal(page.status, 200)
+  const html = text(page)
+  const expected = `<head><base href="/api/mobile/v1/preview/${ticket}/">`
+  assert.ok(html.includes(expected), `应包含 ${expected}`)
+  assert.ok(html.indexOf(expected) < html.indexOf('</head>'))
+  assert.equal(Number(page.headers['content-length']), page.body.length, 'content-length 应重算')
+  assert.match(String(page.headers['content-type']), /^text\/html/)
+})
+
+const css = await request(previewUrl(A.host, ticket, '/style.css'))
+check('CSS 200 且字节原样（非 HTML 不注入）', () => {
+  assert.equal(css.status, 200)
+  assert.equal(text(css), 'body{background:#000;color:#fff}')
+  assert.match(String(css.headers['content-type']), /^text\/css/)
+  assert.equal(css.headers['x-preview-proxy'], 'dsh-mobile-port-preview')
+})
+
+const png = await request(previewUrl(A.host, ticket, '/pic.png'))
+check('PNG 200 且字节完全一致', () => {
+  assert.equal(png.status, 200)
+  assert.equal(png.body.length, PNG.length)
+  assert.ok(png.body.equals(PNG))
+})
+
+const big = await request(previewUrl(A.host, ticket, '/big.bin'))
+check('3MiB 大文件 200 且逐块透传（字节一致）', () => {
+  assert.equal(big.status, 200)
+  assert.equal(big.body.length, BIG.length)
+  assert.ok(big.body.equals(BIG))
+})
+
+const headRes = await request(previewUrl(A.host, ticket, '/'), { method: 'HEAD' })
+check('HEAD 200、有 content-length、无正文', () => {
+  assert.equal(headRes.status, 200)
+  assert.ok(Number(headRes.headers['content-length']) > 0)
+  assert.equal(headRes.body.length, 0)
+})
+
+const missing = await request(previewUrl(A.host, ticket, '/missing'))
+check('上游 404 原样透传（状态码 + 正文）', () => {
+  assert.equal(missing.status, 404)
+  assert.match(text(missing), /404 from dev server/)
+})
+
+const boom = await request(previewUrl(A.host, ticket, '/boom'))
+check('上游 500 原样透传', () => {
+  assert.equal(boom.status, 500)
+  assert.equal(text(boom), 'boom')
+})
+
+const noHead = await request(previewUrl(A.host, ticket, '/no-head.html'))
+check('没有 <head> 的 HTML：base 放最前面（尽力而为）', () => {
+  assert.equal(noHead.status, 200)
+  assert.ok(text(noHead).startsWith(`<base href="/api/mobile/v1/preview/${ticket}/">`))
+})
+
+const locked = await request(previewUrl(A.host, ticket, '/headers.html'))
+check('剥掉上游 X-Frame-Options / CSP；Set-Cookie 的 Path 改写到前缀', () => {
+  assert.equal(locked.status, 200)
+  assert.equal(locked.headers['x-frame-options'], undefined)
+  assert.equal(locked.headers['content-security-policy'], undefined)
+  const cookies = [].concat(locked.headers['set-cookie'] || [])
+  assert.equal(cookies.length, 2)
+  for (const cookie of cookies) {
+    assert.ok(cookie.includes(`Path=/api/mobile/v1/preview/${ticket}/`), cookie)
+    assert.ok(!/;\s*Path=\/;/i.test(cookie), cookie)
+  }
+})
+
+const gz = await request(previewUrl(A.host, ticket, '/gzip.html'))
+check('上游无视 accept-encoding 仍 gzip：解压后注入，响应不再带 content-encoding', () => {
+  assert.equal(gz.status, 200)
+  assert.equal(gz.headers['content-encoding'], undefined)
+  const html = text(gz)
+  assert.ok(html.includes(`<base href="/api/mobile/v1/preview/${ticket}/">`))
+  assert.ok(html.includes('gzip 页面'))
+  assert.equal(Number(gz.headers['content-length']), gz.body.length)
+})
+
+const echo = await request(previewUrl(A.host, ticket, '/echo/deep?x=1&y=2'), {
+  headers: {
+    cookie: 'sid=should-not-forward',
+    'x-dsh-instance': 'should-not-forward',
+    'x-dsh-device-credential': 'should-not-forward',
+    'accept-encoding': 'gzip, br',
+    'user-agent': 'f13-test',
+  },
+})
+check('路径/查询串原样给上游；剥 cookie、x-dsh-*、accept-encoding，加 x-forwarded-prefix', () => {
+  const payload = json(echo)
+  assert.equal(payload.url, '/echo/deep?x=1&y=2')
+  assert.equal(payload.headers['user-agent'], 'f13-test')
+  assert.equal(payload.headers.cookie, undefined)
+  assert.equal(payload.headers['x-dsh-instance'], undefined)
+  assert.equal(payload.headers['x-dsh-device-credential'], undefined)
+  assert.equal(payload.headers['accept-encoding'], undefined, 'accept-encoding 必须剥掉')
+  assert.equal(payload.headers['x-forwarded-prefix'], `/api/mobile/v1/preview/${ticket}`)
+})
+
+const redirect = await request(previewUrl(A.host, ticket, '/redirect'))
+check('302 状态与 Location 原样透传', () => {
+  assert.equal(redirect.status, 302)
+  assert.equal(redirect.headers.location, '/login')
+})
+
+const method405 = await request(previewUrl(A.host, ticket, '/'), { method: 'POST' })
+check('POST 到反代 → 405 + Allow: GET, HEAD', () => {
+  assert.equal(method405.status, 405)
+  assert.equal(method405.headers.allow, 'GET, HEAD')
+  assert.equal(method405.headers['x-preview-error'], 'method-not-allowed')
+})
+
+const noTicket = await request(`${A.host.base}/api/mobile/v1/preview/`)
+check('没有 ticket → 401 missing-ticket', () => {
+  assert.equal(noTicket.status, 401)
+  assert.equal(noTicket.headers['x-preview-error'], 'missing-ticket')
+})
+
+const unknown = await request(`${A.host.base}/api/mobile/v1/preview/00000000-0000-0000-0000-000000000000/`)
+check('不存在的 ticket → 401 unknown-ticket', () => {
+  assert.equal(unknown.status, 401)
+  assert.equal(unknown.headers['x-preview-error'], 'unknown-ticket')
+})
+
+const blocked = await request(`${A.host.base}/api/mobile/v1/preview-ticket`, {
+  method: 'POST',
+  headers: { authorization: 'Bearer good-token', 'content-type': 'application/json' },
+  body: JSON.stringify({ port: 6379 }),
+})
+check('黑名单端口 6379 → 403 port-blocked', () => {
+  assert.equal(blocked.status, 403)
+  assert.equal(json(blocked).error.code, 'port-blocked')
+})
+
+const dshPort = await request(`${A.host.base}/api/mobile/v1/preview-ticket`, {
+  method: 'POST',
+  headers: { authorization: 'Bearer good-token', 'content-type': 'application/json' },
+  body: JSON.stringify({ port: A.host.port }),
+})
+check('DSH 自己的 web 端口 → 403 port-blocked', () => {
+  assert.equal(dshPort.status, 403)
+  assert.equal(json(dshPort).error.code, 'port-blocked')
+})
+
+for (const [label, value] of [['0', 0], ['65536', 65536], ['非数字', 'abc'], ['小数', 80.5]]) {
+  const res = await request(`${A.host.base}/api/mobile/v1/preview-ticket`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer good-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ port: value }),
+  })
+  check(`端口 ${label} → 400 invalid-port`, () => {
+    assert.equal(res.status, 400)
+    assert.equal(json(res).error.code, 'invalid-port')
+  })
+}
+
+// 502：先把一个端口开出来再关掉，保证没人监听
+const probe = http.createServer((_req, res) => res.end('x'))
+const closedPort = await listen(probe)
+await new Promise((resolve) => probe.close(resolve))
+const closedTicket = json(await issueTicket(A.host, closedPort))
+const refused = await request(previewUrl(A.host, closedTicket.ticket, '/'))
+check('端口没人监听 → 502 upstream-refused（HTML 错误页）', () => {
+  assert.equal(refused.status, 502)
+  assert.equal(refused.headers['x-preview-error'], 'upstream-refused')
+  assert.match(text(refused), /127\.0\.0\.1/)
+})
+
+/* ── 场景 B：复用次数用尽 ─────────────────────────────────────────── */
+console.log('\n# B. ticketReuseLimit: 2（证明预算用完即废）')
+const B = await bootGateway(upPort, { ticketReuseLimit: 2 })
+const bt = json(await issueTicket(B.host, upPort)).ticket
+const r1 = await request(previewUrl(B.host, bt, '/'))
+const r2 = await request(previewUrl(B.host, bt, '/style.css'))
+const r3 = await request(previewUrl(B.host, bt, '/pic.png'))
+check('第 1、2 次 200，第 3 次 401 ticket-exhausted', () => {
+  assert.equal(r1.status, 200)
+  assert.equal(r2.status, 200)
+  assert.equal(r3.status, 401)
+  assert.equal(r3.headers['x-preview-error'], 'ticket-exhausted')
+})
+await B.host.close()
+
+/* ── 场景 C：60s 过期（用 120ms 代表） ────────────────────────────── */
+console.log('\n# C. ticketTtlMs: 120（证明到期即废）')
+const C = await bootGateway(upPort, { ticketTtlMs: 120, ticketReuseLimit: 500 })
+const ct = json(await issueTicket(C.host, upPort)).ticket
+const beforeExpiry = await request(previewUrl(C.host, ct, '/'))
+await wait(250)
+const afterExpiry = await request(previewUrl(C.host, ct, '/'))
+check('过期前 200，过期后 401 ticket-expired', () => {
+  assert.equal(beforeExpiry.status, 200)
+  assert.equal(afterExpiry.status, 401)
+  assert.equal(afterExpiry.headers['x-preview-error'], 'ticket-expired')
+})
+await C.host.close()
+
+/* ── 场景 D：上游超时 ────────────────────────────────────────────── */
+console.log('\n# D. upstreamTimeoutMs: 150 + 上游 400ms 才回 → 504')
+const D = await bootGateway(upPort, { upstreamTimeoutMs: 150 })
+const dt = json(await issueTicket(D.host, upPort)).ticket
+const slow = await request(previewUrl(D.host, dt, '/slow'))
+check('上游超时 → 504 upstream-timeout', () => {
+  assert.equal(slow.status, 504)
+  assert.equal(slow.headers['x-preview-error'], 'upstream-timeout')
+})
+await D.host.close()
+
+/* ── 场景 E：关掉凭据校验（本地手工验证用） ──────────────────────── */
+console.log('\n# E. requireCredential: false')
+const E = await bootGateway(upPort, { requireCredential: false })
+const noAuthRes = await request(`${E.host.base}/api/mobile/v1/preview-ticket`, {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ port: upPort }),
+})
+check('不带凭据也能发 ticket（仅当显式关掉校验）', () => {
+  assert.equal(noAuthRes.status, 200)
+  assert.equal(json(noAuthRes).ok, true)
+})
+await E.host.close()
+
+/* ── 收尾 ───────────────────────────────────────────────────────── */
+await A.host.close()
+await new Promise((resolve) => upstream.server.close(resolve))
+
+console.log(`\n${passed} passed, ${failed} failed`)
+if (failed > 0) process.exitCode = 1
