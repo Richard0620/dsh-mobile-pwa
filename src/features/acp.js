@@ -2,6 +2,16 @@ import { state } from '../core/state.js';
 
 const ACP_TOKEN_KEY = 'dsh.acp.token';
 
+const ACP_PRESET_MODELS = [
+  { agentId: 'agy', id: '', label: 'Gemini (默认)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'dsh', id: '', label: 'DSH (ACP)', sub: 'DeepSeek · 额度：—' },
+];
+
 if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() => {
   const h = location.hash || '';
   const m = /[#&]acptoken=([^&]+)/.exec(h);
@@ -10,6 +20,10 @@ if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() 
     try { history.replaceState(null, '', location.pathname + location.search); } catch {}
   }
 })();
+
+function normPath(p) {
+  return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
 
 function acpToken() {
   try { return (typeof localStorage !== 'undefined' ? localStorage.getItem(ACP_TOKEN_KEY) : '') || ''; }
@@ -61,7 +75,7 @@ function parseEventData(ev) {
 
 function mapTaskToSession(t) {
   const agent = t.agentId || 'acp';
-  const badge = agent === 'agy' ? 'Gemini' : agent === 'dsh' ? 'DSH' : agent.toUpperCase();
+  const badge = agent === 'agy' ? 'AGY' : agent === 'dsh' ? 'DSH·ACP' : agent.toUpperCase();
   const title = (t.title && t.title !== t.id) ? t.title : `${badge} 会话 (${t.id.slice(0, 6)})`;
   const ts = Date.parse(t.last_active_at || t.created_at || '') || Date.now();
   const wf = String(t.workflow_status || '').toLowerCase();
@@ -120,11 +134,121 @@ async function createAcpTask(agentId, cwd) {
   return mapped;
 }
 
-async function acpSend(sid, text) {
+async function acpTaskMeta(sid) {
+  const taskId = acpTaskIdOf(sid);
+  const t = await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
+  const opts = Array.isArray(t && t.configOptions) ? t.configOptions : [];
+  const modelOpt = opts.find(o => o && o.id === 'model');
+  const effortOpt = opts.find(o => o && (o.id === 'reasoning_effort' || o.id === 'thinking'));
+  const efforts = ((effortOpt && effortOpt.options) || []).map(o => ({
+    id: o.value || o.id,
+    name: o.name || o.label || o.value || o.id,
+  }));
+  const rawModels = (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length)
+    ? modelOpt.options.map(o => ({
+        id: o.value || o.id,
+        name: o.name || o.label || o.value || o.id,
+        reasoning: efforts.length ? { efforts } : undefined,
+      }))
+    : ACP_PRESET_MODELS.filter(m => m.id).map(m => ({
+        id: m.id,
+        name: m.label,
+        reasoning: efforts.length ? { efforts } : undefined,
+      }));
+  const curModel = (modelOpt && modelOpt.currentValue) || (t && t.model) || '';
+  const curEffort = (effortOpt && effortOpt.currentValue) || '';
+  return {
+    groups: [{ id: 'acp', name: '额度：—', models: rawModels }],
+    current: { provider: 'acp', model: curModel, reasoningEffort: curEffort },
+  };
+}
+
+async function acpSetModel(sid, modelId, reasoningEffort) {
+  const taskId = acpTaskIdOf(sid);
+  if (modelId) {
+    await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/model`, {
+      method: 'PUT',
+      body: { value: modelId },
+    });
+  }
+  if (reasoningEffort) {
+    await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/reasoning-effort`, {
+      method: 'PUT',
+      body: { value: reasoningEffort },
+    });
+  }
+}
+
+async function acpUploadAttachment(sid, file) {
+  const taskId = acpTaskIdOf(sid);
+  const fd = new FormData();
+  fd.append('file', file, file.name || 'file');
+  const res = await fetch(`/acp/api/v1/tasks/${encodeURIComponent(taskId)}/attachments`, {
+    method: 'POST',
+    headers: acpToken() ? { authorization: `Bearer ${acpToken()}` } : {},
+    body: fd,
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) throw new Error((data && data.error) || `附件上传失败 (${res.status})`);
+  const isImg = /^image\//i.test(file.type || '');
+  return {
+    kind: isImg ? 'image' : 'file',
+    attachmentId: data.attachmentId || data.id,
+    displayName: data.displayName || file.name || 'file',
+    mimeType: data.mimeType || file.type || 'application/octet-stream',
+  };
+}
+
+function acpOpenStream(sid, { onEvent, onState } = {}) {
+  const taskId = acpTaskIdOf(sid);
+  let stopped = false;
+  let es = null;
+  let timer = null;
+
+  async function connect() {
+    if (stopped) return;
+    try {
+      const r = await acpApi('/api/v1/sse-ticket', { method: 'POST', body: {} });
+      if (stopped || !r || !r.ticket) return;
+      es = new EventSource(`/acp/api/v1/tasks/${encodeURIComponent(taskId)}/events/stream?ticket=${encodeURIComponent(r.ticket)}`);
+      es.onopen = () => { if (!stopped) onState?.('open'); };
+      es.onmessage = (ev) => {
+        if (stopped) return;
+        try { onEvent?.(JSON.parse(ev.data)); } catch { onEvent?.({}); }
+      };
+      es.onerror = () => {
+        if (es) { try { es.close(); } catch {} es = null; }
+        if (stopped) return;
+        onState?.('closed');
+        timer = setTimeout(connect, 3000);
+      };
+    } catch (e) {
+      if (stopped) return;
+      onState?.('closed', e);
+      timer = setTimeout(connect, 4000);
+    }
+  }
+  connect();
+  return {
+    close() {
+      stopped = true;
+      clearTimeout(timer);
+      if (es) { try { es.close(); } catch {} es = null; }
+      onState?.('closed');
+    },
+  };
+}
+
+async function acpSend(sid, text, attachments = []) {
   const taskId = acpTaskIdOf(sid);
   return acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/prompt`, {
     method: 'POST',
-    body: { text },
+    body: {
+      text: text || '(附件)',
+      ...(attachments && attachments.length ? { attachments } : {}),
+    },
   });
 }
 
@@ -228,19 +352,25 @@ async function loadAcpSubagentMessages(childSid) {
 }
 
 export {
+  ACP_PRESET_MODELS,
   ACP_TOKEN_KEY,
   acpApi,
   acpCancel,
   acpEventsToMessages,
+  acpOpenStream,
   acpRespondPermission,
   acpSend,
+  acpSetModel,
   acpTaskIdOf,
+  acpTaskMeta,
   acpToken,
+  acpUploadAttachment,
   createAcpTask,
   isAcpSession,
   loadAcpSessionData,
   loadAcpSubagentMessages,
   loadAcpSubagentsFor,
   loadAcpTasks,
+  normPath,
   setAcpToken,
 };

@@ -11,6 +11,7 @@ import { setNetMode } from '../core/net.js';
 import { openSheet } from '../components/sheet.js';
 import { openInfoBox } from '../components/chrome.js';
 import { openFileDrawer, samePath } from '../components/file-drawer.js';
+import { acpSetModel, acpTaskMeta, isAcpSession } from './acp.js';
 
 function workspaceOf(sessionId) {
   for (const w of state.workspaces) {
@@ -474,7 +475,9 @@ async function reloadApp() {
 
 async function loadModel() {
   try {
-    const r = await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
+    const r = isAcpSession(state.sessionId)
+      ? await acpTaskMeta(state.sessionId)
+      : await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
     state.modelGroups = r.groups || [];
     state.modelMeta = r.current || null;
     let label = null;
@@ -533,9 +536,13 @@ function pickEffort(provider, m) {
 
 async function applyModel(provider, model, reasoningEffort) {
   try {
-    await api('/api/mobile/v1/session/select-model', { method:'POST', body: {
-      sessionId: state.sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}),
-    }});
+    if (isAcpSession(state.sessionId)) {
+      await acpSetModel(state.sessionId, model, reasoningEffort);
+    } else {
+      await api('/api/mobile/v1/session/select-model', { method:'POST', body: {
+        sessionId: state.sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}),
+      }});
+    }
     await loadModel();
     if (state.view === 'session') paintSession();
   } catch (e) { toast('切换模型失败：' + (e.message || e)); }

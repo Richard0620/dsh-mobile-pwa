@@ -1,0 +1,28 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { acpEventsToMessages, normPath } from '../src/features/acp.js';
+
+test('normPath normalizes Windows and POSIX workspace paths', () => {
+  assert.equal(normPath('D:\\Vibe\\PWA\\pwa\\'), 'd:/vibe/pwa/pwa');
+  assert.equal(normPath('  d:/Vibe/PWA/pwa '), 'd:/vibe/pwa/pwa');
+});
+
+test('acpEventsToMessages maps user, assistant, tool, system, collaboration, and error events', () => {
+  const msgs = acpEventsToMessages([
+    { id: 1, type: 'user_message', data: JSON.stringify({ text: 'hi' }), created_at: '2026-11-28T00:00:00Z' },
+    { id: 2, type: 'tool_call', data: JSON.stringify({ id: 'c1', title: 'read_file' }) },
+    { id: 3, type: 'system_message', data: JSON.stringify({ title: 'Created task', body: 'ok' }) },
+    { id: 4, type: 'collaboration_prompt', data: JSON.stringify({ text: 'done' }) },
+    { id: 5, type: 'assistant_message', data: JSON.stringify({ text: 'summary' }) },
+    { id: 6, type: 'prompt_error', data: JSON.stringify({ message: 'boom' }) },
+  ]);
+  assert.equal(msgs.length, 6);
+  assert.equal(msgs[0].role, 'user');
+  assert.equal(msgs[0].text, 'hi');
+  assert.equal(msgs[1].blocks[0].type, 'tool-call');
+  assert.equal(msgs[1].blocks[0].name, 'read_file');
+  assert.match(msgs[2].text, /Created task/);
+  assert.match(msgs[3].text, /子任务回传/);
+  assert.equal(msgs[4].text, 'summary');
+  assert.match(msgs[5].text, /boom/);
+});

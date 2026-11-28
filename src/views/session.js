@@ -17,7 +17,7 @@ import { renderStopCard, revealStopCard, stopSummaryItem } from '../features/sto
 import { renderSubagentBar, subagentBarItem } from '../features/subagents.js';
 import { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } from '../features/queue-cards.js';
 import { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } from '../features/session-actions.js';
-import { acpSend, isAcpSession } from '../features/acp.js';
+import { acpSend, acpUploadAttachment, isAcpSession } from '../features/acp.js';
 import { loadMessages, refreshAll } from '../features/sync.js';
 
 function repaintSessionKeepingScroll() {
@@ -651,20 +651,28 @@ function renderSession(wrap) {
     sendBtn.disabled = true;
 
     // 先把还没上传的附件传掉（此时才产生 uploadId，不会过期）
+    const acpAtts = [];
     for (const a of atts) {
+      if (a.acpAtt) { acpAtts.push(a.acpAtt); continue; }
       if (a.uploadId || a.path || !a.file) continue;
       a.uploading = true;
       if (sameSession()) renderAttach();
       try {
-        const up = await uploadFile(a.file, (i, n) => {
-          if (state.sessionId !== sid) return;
-          a.progress = i / n;
-          try { updateAttachProgress(a); } catch {}
-        });
-        const isImg = (a.mediaType || '').startsWith('image/');
-        a.uploadId = isImg ? up.uploadId : null;
-        a.path = isImg ? null : up.path;
-        a.file = null;
+        if (isAcpSession(sid)) {
+          a.acpAtt = await acpUploadAttachment(sid, a.file);
+          acpAtts.push(a.acpAtt);
+          a.file = null;
+        } else {
+          const up = await uploadFile(a.file, (i, n) => {
+            if (state.sessionId !== sid) return;
+            a.progress = i / n;
+            try { updateAttachProgress(a); } catch {}
+          });
+          const isImg = (a.mediaType || '').startsWith('image/');
+          a.uploadId = isImg ? up.uploadId : null;
+          a.path = isImg ? null : up.path;
+          a.file = null;
+        }
       } catch (e) {
         a.uploading = false; state.sending = false;
         if (sameSession()) { renderAttach(); toast('附件上传失败：' + (e.message || e)); }
@@ -696,7 +704,7 @@ function renderSession(wrap) {
 
     try {
       if (isAcpSession(sid)) {
-        await acpSend(sid, fullText);
+        await acpSend(sid, fullText, acpAtts);
       } else {
         await api('/api/mobile/v1/session/send', { method:'POST', body: {
           sessionId: sid, content: blocks, clientMessageId: uuid(),

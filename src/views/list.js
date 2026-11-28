@@ -12,13 +12,17 @@ import { openFileDrawer } from '../components/file-drawer.js';
 import { openPushDiag, openPushSettings } from '../features/push.js';
 import { buildSearchResults, hlText } from '../features/search.js';
 import { loadTermAgents, renderTerminalTab, termAgents, termToken } from '../features/terminal.js';
-import { acpToken, createAcpTask, loadAcpTasks, setAcpToken } from '../features/acp.js';
+import { acpToken, createAcpTask, loadAcpTasks, normPath, setAcpToken } from '../features/acp.js';
 import { toast } from '../core/toast.js';
 import { loadArchived, newWorkspace, openAbout, openConnInfo, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } from '../features/session-actions.js';
 import { openSession, refreshAll } from '../features/sync.js';
 
 function renderList(wrap, opts = {}) {
   if (Date.now() - termAgents.at > 15000) loadTermAgents();
+  if (acpToken() && Date.now() - (state.acpAt || 0) > 15000) {
+    state.acpAt = Date.now();
+    loadAcpTasks().then(() => { if (state.view === 'list' && state.tab === 'all') render(); });
+  }
   const menu = el('button', { class:'ico', text:'☰', 'data-bell':'', onclick: () => openSheet([
     { label:'刷新', icon:'⟳', run: () => refreshAll(true) },
     { label:'新建工作区…', icon:'📁', run: newWorkspace },
@@ -202,6 +206,7 @@ function renderList(wrap, opts = {}) {
         el('div', { class:'t' },
           s.pinned && !opts.hidePin ? el('span', { class:'pinmark', text:'📌' }) : null,
           el('div', { class:'tmain' },
+            s.acpBadge ? el('span', { class:'wsmark', style:'margin-right:6px', text: s.acpBadge }) : null,
             el('span', { class:'title', text: s.title || '(无标题)' }),
             opts.showWs ? el('span', { class:'wsmark', text: (workspaceOf(s.sessionId) || {}).title || '' }) : null),
           el('span', { class:'time', text: fmtTime(s.updatedAt) })),
@@ -267,8 +272,9 @@ function renderList(wrap, opts = {}) {
   for (const w of state.workspaces) {
     groups.set(`w:${w.workspaceId}`, { key: `w:${w.workspaceId}`, name: w.title || w.path, path: w.path, git: w.git, items: [] });
   }
-  for (const s of state.sessions) {
-    const w = workspaceOf(s.sessionId);
+  const allSessions = [...state.sessions, ...(acpToken() ? (state.acpSessions || []) : [])];
+  for (const s of allSessions) {
+    const w = workspaceOf(s.sessionId) || (s.cwd ? state.workspaces.find(x => normPath(x.path) === normPath(s.cwd)) : null);
     const key = w ? `w:${w.workspaceId}` : `c:${s.cwd || '(未登记)'}`;
     if (!groups.has(key)) {
       const name = w ? (w.title || w.path) : (s.cwd ? s.cwd.split(/[\\/]/).pop() : '(未登记目录)');

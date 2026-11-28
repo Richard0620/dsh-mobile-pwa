@@ -10,7 +10,7 @@ import { applyLiveSteps, beginTurn, endTurn, findTodoPhase, markBusy, paintProg,
 import { turnFromFrame } from './stop-summary.js';
 import { loadSubagents } from './subagents.js';
 import { pushCard } from './queue-cards.js';
-import { isAcpSession, loadAcpSessionData } from './acp.js';
+import { acpOpenStream, isAcpSession, loadAcpSessionData } from './acp.js';
 import { loadModel } from './session-actions.js';
 
 async function refreshAll(force=false) {
@@ -98,9 +98,7 @@ function openSession(s) {
   // 先取完消息拿到正确的 lastSeq，再订阅流：否则 lastSeq=0 会把历史帧（含旧审批）整体回放一遍
   // force=true：打开会话（包括从通知点进来）一律落到最新一条，别停在历史位置
   loadMessages(true).then(() => {
-    if (!isAcpSession(s.sessionId)) {
-      loadModel(); subscribeSession();
-    }
+    loadModel(); subscribeSession();
     // 图片/代码块加载后高度会变，再补两次贴底
     requestAnimationFrame(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; });
     setTimeout(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; }, 350);
@@ -215,15 +213,28 @@ async function loadMessages(force=false, sidOverride=null) {
 function subscribeSession() {
   state.live?.close();
   const sid = state.sessionId;
+  const onState = (st, err) => {
+    state.stream = st;
+    if (!ui.dot) return;
+    ui.dot.className = st === 'open' ? 'dot run' : 'dot';
+    ui.dot.title = st === 'open' ? '实时已连接' : `重连中…${err ? ' ' + (err.message || err) : ''}`;
+    paintProg(true);
+    syncBusyTicker();
+  };
+  if (isAcpSession(sid)) {
+    let t = null;
+    state.live = acpOpenStream(sid, {
+      onState,
+      onEvent: () => {
+        if (state.sessionId !== sid) return;
+        clearTimeout(t);
+        t = setTimeout(() => { if (state.sessionId === sid) loadMessages(false, sid); }, 250);
+      },
+    });
+    return;
+  }
   state.live = openStream(`/api/mobile/v1/session/stream?sessionId=${encodeURIComponent(sid)}&lastSeq=${state.lastSeq}`, {
-    onState: (st, err) => {
-      state.stream = st;
-      if (!ui.dot) return;
-      ui.dot.className = st === 'open' ? 'dot run' : 'dot';
-      ui.dot.title = st === 'open' ? '实时已连接' : `重连中…${err ? ' ' + (err.message || err) : ''}`;
-      paintProg(true);
-      syncBusyTicker();
-    },
+    onState,
     onFrame: f => { if (state.sessionId === sid) onFrame(f); },
   });
 }
