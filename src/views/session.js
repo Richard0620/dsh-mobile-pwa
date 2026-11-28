@@ -229,6 +229,21 @@ function renderSession(wrap) {
     const s = state.sessStats;
     const c = state.ctxInfo || {};
     metabar.replaceChildren();
+    if (isAcpSession(state.sessionId)) {
+      if (c.used && c.window) {
+        metabar.style.display = '';
+        const pct = Math.round((c.used / c.window) * 100);
+        const tone = pct >= 85 ? 'var(--bad)' : pct >= 65 ? 'var(--warn)' : 'var(--fg)';
+        metabar.append(
+          el('span', { style:`font-weight:600;color:${tone}`, text:`上下文 ${pct}%` }),
+          el('span', { text:`${fmtTok(c.used)}/${fmtTok(c.window)}` }),
+        );
+      } else {
+        metabar.style.display = 'none';
+      }
+      return;
+    }
+    metabar.style.display = '';
     if (!s) { metabar.append(el('span', { text:'用量加载中…' })); return; }
     const tps = s.decodeMs > 0 ? Math.round(s.decodeTokens / (s.decodeMs / 1000)) : 0;
     const ttft = (s.ttftSteps && s.ttftMs) ? (s.ttftMs / s.ttftSteps / 1000) : 0;
@@ -817,6 +832,7 @@ function renderSession(wrap) {
     permBtn.classList.toggle('danger', danger);
   }
   const chips = el('div', { class:'chips' }, modelRow, effortRow, permBtn);
+  if (isAcpSession(state.sessionId)) permBtn.style.display = 'none';
   paintPerm();
   async function choosePermission(name, label) {
     if (name === 'danger-full-access') {
@@ -918,7 +934,8 @@ function renderSession(wrap) {
   resetUi({ sessionId: state.sessionId, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
-    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, paintMeta, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+  if (isAcpSession(state.sessionId)) paintMeta();
 
   // 首次绘制必须等 wrap 挂进 #root 之后：render() 在 renderSession 返回后才 append，
   // 而 paintSession 对未连接的 body 会直接 return。以前返回子代理只读页时这里画不出来，

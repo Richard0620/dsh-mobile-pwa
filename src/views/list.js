@@ -12,7 +12,7 @@ import { openFileDrawer } from '../components/file-drawer.js';
 import { openPushDiag, openPushSettings } from '../features/push.js';
 import { buildSearchResults, hlText } from '../features/search.js';
 import { loadTermAgents, renderTerminalTab, termAgents, termToken } from '../features/terminal.js';
-import { acpToken, createAcpTask, loadAcpTasks, normPath, setAcpToken } from '../features/acp.js';
+import { acpToken, loadAcpTasks, normPath, setAcpToken } from '../features/acp.js';
 import { toast } from '../core/toast.js';
 import { loadArchived, newWorkspace, openAbout, openConnInfo, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } from '../features/session-actions.js';
 import { openSession, refreshAll } from '../features/sync.js';
@@ -30,6 +30,14 @@ function renderList(wrap, opts = {}) {
     { label:'连接信息', icon:'⏱', run: openConnInfo },
     { label:'统计', icon:'📊', run: openStats },
     { label:'终端', icon:'⌘', run: () => { location.href = '/agents/'; } },
+    { label:'多模型 Token', icon:'🔑', run: () => {
+      const next = prompt('输入 WebAgent Token（wat_...），留空清除', acpToken());
+      if (next === null) return;
+      setAcpToken(next);
+      state.acpError = '';
+      if (next.trim()) loadAcpTasks().then(render);
+      else { state.acpSessions = []; render(); }
+    } },
     { label:'关于', icon:'ⓘ', run: openAbout },
     { label:'通知提醒', icon:'🔔', run: openPushSettings },
     { label:'推送诊断', icon:'🩺', run: openPushDiag },
@@ -110,22 +118,10 @@ function renderList(wrap, opts = {}) {
       wrap.append(main);
       return;
     }
-    const quickNew = async (agentId) => {
-      try {
-        const s = await createAcpTask(agentId, state.sessionCwd || 'D:/Vibe');
-        openSession(s);
-      } catch (e) { toast('新建失败：' + (e.message || e)); }
-    };
-    main.append(el('div', { style:'display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 12px' },
-      el('button', { class:'btn primary', style:'padding:7px 12px;font-size:13px', text:'＋ Gemini', onclick: () => quickNew('agy') }),
-      el('button', { class:'btn', style:'padding:7px 12px;font-size:13px', text:'＋ DSH (ACP)', onclick: () => quickNew('dsh') }),
-      el('button', { class:'btn', style:'padding:7px 12px;font-size:13px', text:'刷新', onclick: async () => { await loadAcpTasks(); render(); } }),
-      el('button', { class:'btn', style:'padding:7px 12px;font-size:13px', text:'换 Token', onclick: () => { setAcpToken(''); state.acpError = ''; render(); } }),
-    ));
     const q = (state.searchQ || '').trim().toLowerCase();
     const items = (state.acpSessions || []).filter(s => !q || (s.title || '').toLowerCase().includes(q) || (s.acpBadge || '').toLowerCase().includes(q));
     if (!items.length) {
-      main.append(el('div', { class:'empty', text:'还没有多模型会话，点上方 ＋ Gemini 或 ＋ DSH (ACP) 开始' }));
+      main.append(el('div', { class:'empty', text:'还没有多模型会话，点右上角 ＋ 新建或下拉刷新' }));
     } else {
       for (const s of items) {
         const dotCls = s.running ? 'dot run' : 'dot';
@@ -139,6 +135,7 @@ function renderList(wrap, opts = {}) {
             s.lastMessage && s.lastMessage.text ? el('div', { class:'p', text: s.lastMessage.text }) : null)));
       }
     }
+    if (!opts.noPull) installPullToRefresh(main);
     wrap.append(main);
     return;
   }

@@ -493,7 +493,15 @@ async function loadModel() {
       const b = ui.modelEl.querySelector('b');
       if (b) b.textContent = String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
     }
-    if (ui.effortEl) ui.effortEl.textContent = (cur && cur.reasoningEffort) || '推理';
+    if (ui.effortEl) {
+      const effort = cur && cur.reasoningEffort;
+      if (isAcpSession(state.sessionId) && !effort) {
+        ui.effortEl.style.display = 'none';
+      } else {
+        ui.effortEl.style.display = '';
+        ui.effortEl.textContent = effort || '推理';
+      }
+    }
   } catch {}
 }
 

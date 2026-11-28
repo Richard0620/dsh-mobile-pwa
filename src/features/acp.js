@@ -314,6 +314,7 @@ async function loadAcpSessionData(sid) {
     busy,
     model: t.model || '',
     cwd: t.cwdDisplay || t.cwd || '',
+    contextUsage: rt.contextUsage || null,
     pendingPermissions: rt.pendingPermissions || [],
     lastEventSeq: t.lastEventSeq || 0,
   };

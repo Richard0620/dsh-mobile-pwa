@@ -10,7 +10,7 @@ import { applyLiveSteps, beginTurn, endTurn, findTodoPhase, markBusy, paintProg,
 import { turnFromFrame } from './stop-summary.js';
 import { loadSubagents } from './subagents.js';
 import { pushCard } from './queue-cards.js';
-import { acpOpenStream, isAcpSession, loadAcpSessionData } from './acp.js';
+import { acpOpenStream, acpToken, isAcpSession, loadAcpSessionData, loadAcpTasks } from './acp.js';
 import { loadModel } from './session-actions.js';
 
 async function refreshAll(force=false) {
@@ -24,6 +24,7 @@ async function refreshAll(force=false) {
     state.sessions = s.items || [];
     state.workspaces = w.items || [];
     saveListCache(state.sessions);
+    if (acpToken()) loadAcpTasks().then(() => { if (state.view === 'list') render(); }).catch(() => {});
     // 设备流里记下的「别的会话待处理」：强制刷新拿到的最新列表说没有了就撤掉
     // （缓存响应可能滞后，所以只在 force 时清）
     if (force && state.foreign && state.foreign.size) {
@@ -141,6 +142,9 @@ async function loadMessages(force=false, sidOverride=null) {
       state.messages = r.messages || [];
       if (r.model) state.model = { model: r.model };
       if (r.cwd) state.sessionCwd = r.cwd;
+      const cu = r.contextUsage;
+      state.ctxInfo = (cu && cu.size) ? { used: cu.used || 0, window: cu.size } : null;
+      try { ui.paintMeta?.(); } catch {}
       if (r.busy !== state.busy) markBusy(r.busy);
       const taskId = sid.replace(/^acp:/, '');
       const perms = r.pendingPermissions || [];
