@@ -17,6 +17,7 @@ import { renderStopCard, revealStopCard, stopSummaryItem } from '../features/sto
 import { renderSubagentBar, subagentBarItem } from '../features/subagents.js';
 import { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } from '../features/queue-cards.js';
 import { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } from '../features/session-actions.js';
+import { acpSend, isAcpSession } from '../features/acp.js';
 import { loadMessages, refreshAll } from '../features/sync.js';
 
 function repaintSessionKeepingScroll() {
@@ -245,6 +246,7 @@ function renderSession(wrap) {
     for (const p of parts) metabar.append(p);
   }
   async function loadSessionStats() {
+    if (isAcpSession(state.sessionId)) return;
     try {
       const r = await api('/api/mobile/v1/session/stats?sessionId=' + encodeURIComponent(state.sessionId));
       const p = r.projections || {};
@@ -693,9 +695,13 @@ function renderSession(wrap) {
     saveDraft(sid, '');
 
     try {
-      await api('/api/mobile/v1/session/send', { method:'POST', body: {
-        sessionId: sid, content: blocks, clientMessageId: uuid(),
-      }});
+      if (isAcpSession(sid)) {
+        await acpSend(sid, fullText);
+      } else {
+        await api('/api/mobile/v1/session/send', { method:'POST', body: {
+          sessionId: sid, content: blocks, clientMessageId: uuid(),
+        }});
+      }
       if (sameSession()) {
         markBusy(true);
         await loadMessages(false, sid);

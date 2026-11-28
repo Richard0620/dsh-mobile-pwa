@@ -12,6 +12,8 @@ import { openFileDrawer } from '../components/file-drawer.js';
 import { openPushDiag, openPushSettings } from '../features/push.js';
 import { buildSearchResults, hlText } from '../features/search.js';
 import { loadTermAgents, renderTerminalTab, termAgents, termToken } from '../features/terminal.js';
+import { acpToken, createAcpTask, loadAcpTasks, setAcpToken } from '../features/acp.js';
+import { toast } from '../core/toast.js';
 import { loadArchived, newWorkspace, openAbout, openConnInfo, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } from '../features/session-actions.js';
 import { openSession, refreshAll } from '../features/sync.js';
 
@@ -47,6 +49,9 @@ function renderList(wrap, opts = {}) {
   // 老宿主返回全量，loadArchived() 会按「是否出现默认列表里的会话」判断并做差集兜底。
   const tabs = el('div', { class:'tabs' },
     el('b', { class: state.tab === 'all' ? 'on' : '', text:'全部会话', onclick: () => { state.tab = 'all'; if (state.searchQ) state.searchItems = buildSearchResults(state.searchQ.trim().toLowerCase()); render(); } }),
+    el('b', { class: state.tab === 'acp' ? 'on' : '', text:'多模型', onclick: () => {
+      state.tab = 'acp'; state.searchItems = null; render(); loadAcpTasks().then(() => { if (state.view === 'list' && state.tab === 'acp') render(); });
+    } }),
     el('b', { class: state.tab === 'archived' ? 'on' : '', text:'已归档', onclick: () => {
       state.tab = 'archived'; state.archived = null; state.searchItems = null; render(); loadArchived();
     } }),
@@ -76,6 +81,60 @@ function renderList(wrap, opts = {}) {
 
   if (state.tab === 'terminal') {
     renderTerminalTab(main);
+    wrap.append(main);
+    return;
+  }
+
+  if (state.tab === 'acp') {
+    const tok = acpToken();
+    if (!tok || state.acpError) {
+      const inp = el('input', { type:'password', placeholder:'粘贴 WebAgent Token（wat_...）', value: tok,
+        style:'width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);margin:8px 0;font-size:14px' });
+      const saveBtn = el('button', { class:'btn primary', text:'连接多模型后端', onclick: async () => {
+        const v = (inp.value || '').trim();
+        if (!v) { toast('请先粘贴 Token'); return; }
+        setAcpToken(v);
+        state.acpError = '';
+        await loadAcpTasks();
+        render();
+      }});
+      main.append(el('div', { class:'card', style:'margin-top:8px' },
+        el('div', { class:'ct', text:'连接 Gemini / DSH (ACP)' }),
+        el('div', { class:'cmeta', text: state.acpError || '首次使用请粘贴 WebAgent 登录 Token，之后自动保存在本机。' }),
+        inp,
+        el('div', { class:'acts' }, saveBtn)));
+      wrap.append(main);
+      return;
+    }
+    const quickNew = async (agentId) => {
+      try {
+        const s = await createAcpTask(agentId, state.sessionCwd || 'D:/Vibe');
+        openSession(s);
+      } catch (e) { toast('新建失败：' + (e.message || e)); }
+    };
+    main.append(el('div', { style:'display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 12px' },
+      el('button', { class:'btn primary', style:'padding:7px 12px;font-size:13px', text:'＋ Gemini', onclick: () => quickNew('agy') }),
+      el('button', { class:'btn', style:'padding:7px 12px;font-size:13px', text:'＋ DSH (ACP)', onclick: () => quickNew('dsh') }),
+      el('button', { class:'btn', style:'padding:7px 12px;font-size:13px', text:'刷新', onclick: async () => { await loadAcpTasks(); render(); } }),
+      el('button', { class:'btn', style:'padding:7px 12px;font-size:13px', text:'换 Token', onclick: () => { setAcpToken(''); state.acpError = ''; render(); } }),
+    ));
+    const q = (state.searchQ || '').trim().toLowerCase();
+    const items = (state.acpSessions || []).filter(s => !q || (s.title || '').toLowerCase().includes(q) || (s.acpBadge || '').toLowerCase().includes(q));
+    if (!items.length) {
+      main.append(el('div', { class:'empty', text:'还没有多模型会话，点上方 ＋ Gemini 或 ＋ DSH (ACP) 开始' }));
+    } else {
+      for (const s of items) {
+        const dotCls = s.running ? 'dot run' : 'dot';
+        main.append(el('div', { class:'row', onclick: () => openSession(s) },
+          el('span', { class: dotCls }),
+          el('div', { class:'body' },
+            el('div', { class:'t' },
+              el('span', { class:'wsmark', style:'margin-right:6px', text: s.acpBadge || 'ACP' }),
+              el('span', { class:'title', text: s.title || '(无标题)' }),
+              el('span', { class:'time', text: fmtTime(s.updatedAt) })),
+            s.lastMessage && s.lastMessage.text ? el('div', { class:'p', text: s.lastMessage.text }) : null)));
+      }
+    }
     wrap.append(main);
     return;
   }

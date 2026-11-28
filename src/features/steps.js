@@ -3,6 +3,7 @@ import { state, ui } from '../core/state.js';
 import { el } from '../core/dom.js';
 import { toast } from '../core/toast.js';
 import { api } from '../core/api.js';
+import { acpCancel, isAcpSession } from './acp.js';
 import { speechAutoOn, stopSpeak } from './voice.js';
 
 function markBusy(on) {
@@ -217,10 +218,14 @@ async function stopRun() {
   const turn = state.turn;
   const startedAt = state.turnStartedAt || state.busySince || 0;
   try {
-    await api('/api/mobile/v1/session/stop', { method:'POST', body: { sessionId: sid } });
+    if (isAcpSession(sid)) {
+      await acpCancel(sid);
+    } else {
+      await api('/api/mobile/v1/session/stop', { method:'POST', body: { sessionId: sid } });
+    }
     markBusy(false); paintProg(true); paintSession();
     // F4：停止成功后再拉这一轮的交代；失败 / 拿不到 turn 都不画卡
-    if (sid === state.sessionId) loadStopSummary(turn, startedAt);
+    if (sid === state.sessionId && !isAcpSession(sid)) loadStopSummary(turn, startedAt);
   } catch (e) { toast('取消失败：' + (e.message || e)); }
 }
 

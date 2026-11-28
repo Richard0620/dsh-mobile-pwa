@@ -6,6 +6,7 @@ import { api } from '../core/api.js';
 import { openSheet, sheetIconSVG } from '../components/sheet.js';
 import { heroBackHeader } from '../components/chrome.js';
 import { createWorkspaceAt, openWorkspacePicker } from '../features/session-actions.js';
+import { acpToken, createAcpTask } from '../features/acp.js';
 import { openSession, refreshAll } from '../features/sync.js';
 
 function renderNewSession(wrap) {
@@ -49,6 +50,20 @@ function renderNewSession(wrap) {
     el('span', { class:'ci', html:sheetIconSVG('git') }),
     el('b', { text: state.newIsolate ? '隔离工作树' : '共享工作区' }));
 
+  // 引擎选择：DSH 原生 / Gemini (ACP) / DSH (ACP)
+  const agentLabels = { native: 'DSH 原生', agy: 'Gemini (ACP)', dsh: 'DSH (ACP)' };
+  const agentChip = el('button', { class:'chip2' + (state.newAgent && state.newAgent !== 'native' ? ' on' : ''), title:'选择对话引擎', onclick: () => {
+    openSheet([
+      { label:'DSH 原生', sub:'当前桌面宿主会话', icon:'💬', checked: !state.newAgent || state.newAgent === 'native',
+        run: () => { state.newAgent = 'native'; render(); } },
+      { label:'Gemini (ACP)', sub:'通过 WebAgent 调 agy，支持派子任务给 DSH', icon:'✨', checked: state.newAgent === 'agy',
+        run: () => { state.newAgent = 'agy'; render(); } },
+      { label:'DSH (ACP)', sub:'通过 WebAgent 调 dsh-acp', icon:'🤖', checked: state.newAgent === 'dsh',
+        run: () => { state.newAgent = 'dsh'; render(); } },
+    ], '选择引擎');
+  }}, el('span', { class:'ci', text: state.newAgent === 'agy' ? '✨' : state.newAgent === 'dsh' ? '🤖' : '💬' }),
+    el('b', { text: agentLabels[state.newAgent] || 'DSH 原生' }));
+
   const sendBtn = el('button', { class:'send', text:'↑', title:'创建会话并发送', disabled: true,
     onclick: () => submit() });
 
@@ -58,6 +73,20 @@ function renderNewSession(wrap) {
     if (sendBtn.disabled) return;
     sendBtn.disabled = true;
     try {
+      if (state.newAgent === 'agy' || state.newAgent === 'dsh') {
+        if (!acpToken()) {
+          toast('请先在「多模型」Tab 填写 WebAgent Token');
+          sendBtn.disabled = false;
+          return;
+        }
+        const created = await createAcpTask(state.newAgent, (ws && ws.path) || 'D:/Vibe');
+        state.newDraft = '';
+        openSession(created);
+        await new Promise(res => setTimeout(res, 80));
+        if (ui.ta && ui.send) { ui.ta.textContent = text; ui.syncInputButtons?.(); await ui.send(); }
+        else toast('已建多模型会话，但没能自动发出第一条，请手动粘贴');
+        return;
+      }
       const body = {};
       if (state.newWs) body.workspaceId = state.newWs;
       if (state.newIsolate) body.isolate = true;
@@ -79,7 +108,7 @@ function renderNewSession(wrap) {
   wrap.append(el('div', { class:'newpage' },
     el('div', { class:'newbox' },
       ta,
-      el('div', { class:'newchips' }, wsChip, isoChip, el('span', { style:'flex:1' }), sendBtn),
+      el('div', { class:'newchips' }, agentChip, wsChip, state.newAgent === 'native' || !state.newAgent ? isoChip : null, el('span', { style:'flex:1' }), sendBtn),
       el('div', { class:'newhint', text: state.newIsolate
         ? '会在独立工作树里开会话，改完再合并；适合实验性改动'
         : '直接在当前工作区里开会话；⌘/Ctrl + Enter 也能发' }))));

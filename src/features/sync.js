@@ -10,6 +10,7 @@ import { applyLiveSteps, beginTurn, endTurn, findTodoPhase, markBusy, paintProg,
 import { turnFromFrame } from './stop-summary.js';
 import { loadSubagents } from './subagents.js';
 import { pushCard } from './queue-cards.js';
+import { isAcpSession, loadAcpSessionData } from './acp.js';
 import { loadModel } from './session-actions.js';
 
 async function refreshAll(force=false) {
@@ -97,12 +98,16 @@ function openSession(s) {
   // 先取完消息拿到正确的 lastSeq，再订阅流：否则 lastSeq=0 会把历史帧（含旧审批）整体回放一遍
   // force=true：打开会话（包括从通知点进来）一律落到最新一条，别停在历史位置
   loadMessages(true).then(() => {
-    loadModel(); subscribeSession();
+    if (!isAcpSession(s.sessionId)) {
+      loadModel(); subscribeSession();
+    }
     // 图片/代码块加载后高度会变，再补两次贴底
     requestAnimationFrame(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; });
     setTimeout(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; }, 350);
     // 打开即视为已读（宿主侧有 readAt，图标角标也就跟着掉一个）
-    markRead(state.sessionId).then(() => { refreshAll(true); syncBadge(); });
+    if (!isAcpSession(s.sessionId)) {
+      markRead(state.sessionId).then(() => { refreshAll(true); syncBadge(); });
+    }
   });
   // 兜底轮询：SSE 走不通时这条就是主通道，1.5 秒一次，保证"发完马上能看到"。
   // SSE 通的时候它会先到，轮询只是补漏（1.5s 内没有新内容就不会重绘，开销很小）。
@@ -115,7 +120,7 @@ function openSession(s) {
     if (Date.now() - (state.lastMsgLoad || 0) >= gap) loadMessages();
     // F3 目录有 30 秒缓存：轮询顺手补一次，跑完/派完不用手动刷新
     if (Date.now() - (state.subagentsAt || 0) >= 30000) loadSubagents(state.sessionId);
-    if (state.busy && Date.now() - (state.lastRunCheck || 0) > 3000) {
+    if (state.busy && !isAcpSession(state.sessionId) && Date.now() - (state.lastRunCheck || 0) > 3000) {
       state.lastRunCheck = Date.now();
       syncRunning();
       try { ui.loadStats?.(); } catch {}
@@ -130,6 +135,42 @@ function openSession(s) {
 async function loadMessages(force=false, sidOverride=null) {
   const sid = sidOverride || state.sessionId;
   if (!sid) return;
+  if (isAcpSession(sid)) {
+    state.lastMsgLoad = Date.now();
+    try {
+      const r = await loadAcpSessionData(sid);
+      if (state.sessionId !== sid) return;
+      state.messages = r.messages || [];
+      if (r.model) state.model = { model: r.model };
+      if (r.cwd) state.sessionCwd = r.cwd;
+      if (r.busy !== state.busy) markBusy(r.busy);
+      const taskId = sid.replace(/^acp:/, '');
+      const perms = r.pendingPermissions || [];
+      const activeIds = new Set(perms.map(p => 'acp:' + (p.requestId || p.id)));
+      state.cards = (state.cards || []).filter(c => !String(c.id).startsWith('acp:') || activeIds.has(c.id));
+      for (const p of perms) {
+        const reqId = p.requestId || p.id;
+        if (!reqId) continue;
+        const cid = 'acp:' + reqId;
+        if (!state.cards.some(c => c.id === cid)) {
+          state.cards.push({
+            kind: 'approval',
+            id: cid,
+            at: Date.now(),
+            data: {
+              acpTaskId: taskId,
+              acpRequestId: reqId,
+              acpOptions: p.options || [],
+              toolName: p.title || '工具调用',
+              reason: 'ACP 工具调用需要你的确认',
+            },
+          });
+        }
+      }
+      if (state.view === 'session') paintSession(force ? { scroll:'bottom' } : {});
+    } catch (e) { console.warn('acp messages', e); }
+    return;
+  }
   const tok = state.token;
   state.lastMsgLoad = Date.now();
   try {

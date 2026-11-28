@@ -30,7 +30,8 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   // API / 推送 / 配对 / 流式一律直通网络（绝不缓存，绝不吃掉 SSE）
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/push/')
-      || url.pathname.startsWith('/__lan_pair') || url.pathname.startsWith('/agents/')) return;
+      || url.pathname.startsWith('/__lan_pair') || url.pathname.startsWith('/agents/')
+      || url.pathname.startsWith('/acp/')) return;
   if (e.request.method !== 'GET') return;
 
   e.respondWith(
