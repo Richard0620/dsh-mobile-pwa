@@ -20,7 +20,8 @@ function fmtElapsed(ms) {
 
 function busyText() {
   if (!state.busy) return '';
-  return state.busySince ? `深度求索中… ${fmtElapsed(Date.now() - state.busySince)}` : '深度求索中…';
+  const verb = isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…';
+  return state.busySince ? `${verb} ${fmtElapsed(Date.now() - state.busySince)}` : verb;
 }
 
 let busyTicker = null;
@@ -282,7 +283,7 @@ function paintProg(force = false) {
     strip.append(el('div', { class:'row' }, el('span', { class:'cur', text:'实时连接断开，重连中…' })));
   } else if (mode === 'run') {
     const label = total ? `第 ${idx || 1}/${total} 步` : `已跑 ${state.steps.length} 步`;
-    const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : '深度求索中…');
+    const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : (isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…'));
     const live = el('span', { class:'ltext', 'aria-live':'polite' },
       el('b', { text: label }),
       summary ? el('span', { class:'cur', text: summary }) : null);

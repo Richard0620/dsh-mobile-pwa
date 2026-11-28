@@ -3,13 +3,13 @@ import { state } from '../core/state.js';
 const ACP_TOKEN_KEY = 'dsh.acp.token';
 
 const ACP_PRESET_MODELS = [
-  { agentId: 'agy', id: '', label: 'Gemini (默认)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'dsh', id: '', label: 'DSH (ACP)', sub: 'DeepSeek · 额度：—' },
+  { agentId: 'agy', id: '', effort: '', label: 'Gemini (默认)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-neon', effort: 'medium', label: 'Gemini 4 Neon (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-neon', effort: 'high', label: 'Gemini 4 Neon (High)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-carbon', effort: 'medium', label: 'Gemini 4 Carbon (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-hydrogen', effort: 'medium', label: 'Gemini 4 Hydrogen (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'claude-sonnet-5-5', effort: 'medium', label: 'Claude Sonnet 5.5 (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'dsh', id: '', effort: '', label: 'DSH (ACP)', sub: 'DeepSeek · 额度：—' },
 ];
 
 if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() => {
@@ -236,7 +236,6 @@ function acpOpenStream(sid, { onEvent, onState } = {}) {
       stopped = true;
       clearTimeout(timer);
       if (es) { try { es.close(); } catch {} es = null; }
-      onState?.('closed');
     },
   };
 }

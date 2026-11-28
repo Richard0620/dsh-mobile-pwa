@@ -71,7 +71,7 @@ function openSession(s) {
   state.view = 'session';
   state.sessionId = s.sessionId;
   state.sessionTitle = s.title || '(无标题)';
-  state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0;
+  state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0; state.stream = 'idle';
   resetSteps();   // 切会话必须清空过程进度，别把上一个会话的步骤串过来
   state.turn = null; state.turnStartedAt = 0; state.stopSummary = null;
   state.sessionRestore = null;
@@ -139,13 +139,18 @@ async function loadMessages(force=false, sidOverride=null) {
     try {
       const r = await loadAcpSessionData(sid);
       if (state.sessionId !== sid) return;
-      state.messages = r.messages || [];
+      const nextMsgs = r.messages || [];
+      if (nextMsgs.length || !state.messages.some(m => m && m.pending)) {
+        state.messages = nextMsgs;
+      }
       if (r.model) state.model = { model: r.model };
       if (r.cwd) state.sessionCwd = r.cwd;
       const cu = r.contextUsage;
       state.ctxInfo = (cu && cu.size) ? { used: cu.used || 0, window: cu.size } : null;
       try { ui.paintMeta?.(); } catch {}
-      if (r.busy !== state.busy) markBusy(r.busy);
+      if (r.busy !== state.busy) {
+        if (r.busy) beginTurn(); else endTurn();
+      }
       const taskId = sid.replace(/^acp:/, '');
       const perms = r.pendingPermissions || [];
       const activeIds = new Set(perms.map(p => 'acp:' + (p.requestId || p.id)));

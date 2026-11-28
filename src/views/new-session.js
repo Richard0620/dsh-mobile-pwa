@@ -61,8 +61,8 @@ function renderNewSession(wrap) {
         label: m.label,
         sub: m.sub,
         icon: m.agentId === 'agy' ? '✨' : '🤖',
-        checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id,
-        run: () => { state.newModelChoice = { agentId: m.agentId, modelId: m.id, label: m.label }; render(); },
+        checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id && (curChoice.effort || '') === (m.effort || ''),
+        run: () => { state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: m.effort || '', label: m.label }; render(); },
       })),
     ];
     openSheet(items, '选择模型（先选工作区 → 再选模型）');
@@ -86,8 +86,8 @@ function renderNewSession(wrap) {
           return;
         }
         const created = await createAcpTask(choice.agentId, (ws && ws.path) || 'D:/Vibe');
-        if (choice.modelId) {
-          try { await acpSetModel(created.sessionId, choice.modelId); } catch {}
+        if (choice.modelId || choice.effort) {
+          try { await acpSetModel(created.sessionId, choice.modelId, choice.effort); } catch {}
         }
         state.newDraft = '';
         openSession(created);

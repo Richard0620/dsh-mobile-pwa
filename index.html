@@ -4658,13 +4658,13 @@ const { state } = __m2;
 const ACP_TOKEN_KEY = 'dsh.acp.token';
 
 const ACP_PRESET_MODELS = [
-  { agentId: 'agy', id: '', label: 'Gemini (默认)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'dsh', id: '', label: 'DSH (ACP)', sub: 'DeepSeek · 额度：—' },
+  { agentId: 'agy', id: '', effort: '', label: 'Gemini (默认)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-neon', effort: 'medium', label: 'Gemini 4 Neon (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-neon', effort: 'high', label: 'Gemini 4 Neon (High)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-carbon', effort: 'medium', label: 'Gemini 4 Carbon (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-hydrogen', effort: 'medium', label: 'Gemini 4 Hydrogen (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'claude-sonnet-5-5', effort: 'medium', label: 'Claude Sonnet 5.5 (Medium)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'dsh', id: '', effort: '', label: 'DSH (ACP)', sub: 'DeepSeek · 额度：—' },
 ];
 
 if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() => {
@@ -4891,7 +4891,6 @@ function acpOpenStream(sid, { onEvent, onState } = {}) {
       stopped = true;
       clearTimeout(timer);
       if (es) { try { es.close(); } catch {} es = null; }
-      onState?.('closed');
     },
   };
 }
@@ -5033,7 +5032,8 @@ function fmtElapsed(ms) {
 
 function busyText() {
   if (!state.busy) return '';
-  return state.busySince ? `深度求索中… ${fmtElapsed(Date.now() - state.busySince)}` : '深度求索中…';
+  const verb = isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…';
+  return state.busySince ? `${verb} ${fmtElapsed(Date.now() - state.busySince)}` : verb;
 }
 
 let busyTicker = null;
@@ -5295,7 +5295,7 @@ function paintProg(force = false) {
     strip.append(el('div', { class:'row' }, el('span', { class:'cur', text:'实时连接断开，重连中…' })));
   } else if (mode === 'run') {
     const label = total ? `第 ${idx || 1}/${total} 步` : `已跑 ${state.steps.length} 步`;
-    const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : '深度求索中…');
+    const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : (isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…'));
     const live = el('span', { class:'ltext', 'aria-live':'polite' },
       el('b', { text: label }),
       summary ? el('span', { class:'cur', text: summary }) : null);
@@ -7017,7 +7017,7 @@ function openSession(s) {
   state.view = 'session';
   state.sessionId = s.sessionId;
   state.sessionTitle = s.title || '(无标题)';
-  state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0;
+  state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0; state.stream = 'idle';
   resetSteps();   // 切会话必须清空过程进度，别把上一个会话的步骤串过来
   state.turn = null; state.turnStartedAt = 0; state.stopSummary = null;
   state.sessionRestore = null;
@@ -7085,13 +7085,18 @@ async function loadMessages(force=false, sidOverride=null) {
     try {
       const r = await loadAcpSessionData(sid);
       if (state.sessionId !== sid) return;
-      state.messages = r.messages || [];
+      const nextMsgs = r.messages || [];
+      if (nextMsgs.length || !state.messages.some(m => m && m.pending)) {
+        state.messages = nextMsgs;
+      }
       if (r.model) state.model = { model: r.model };
       if (r.cwd) state.sessionCwd = r.cwd;
       const cu = r.contextUsage;
       state.ctxInfo = (cu && cu.size) ? { used: cu.used || 0, window: cu.size } : null;
       try { ui.paintMeta?.(); } catch {}
-      if (r.busy !== state.busy) markBusy(r.busy);
+      if (r.busy !== state.busy) {
+        if (r.busy) beginTurn(); else endTurn();
+      }
       const taskId = sid.replace(/^acp:/, '');
       const perms = r.pendingPermissions || [];
       const activeIds = new Set(perms.map(p => 'acp:' + (p.requestId || p.id)));
@@ -7872,8 +7877,8 @@ function renderNewSession(wrap) {
         label: m.label,
         sub: m.sub,
         icon: m.agentId === 'agy' ? '✨' : '🤖',
-        checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id,
-        run: () => { state.newModelChoice = { agentId: m.agentId, modelId: m.id, label: m.label }; render(); },
+        checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id && (curChoice.effort || '') === (m.effort || ''),
+        run: () => { state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: m.effort || '', label: m.label }; render(); },
       })),
     ];
     openSheet(items, '选择模型（先选工作区 → 再选模型）');
@@ -7897,8 +7902,8 @@ function renderNewSession(wrap) {
           return;
         }
         const created = await createAcpTask(choice.agentId, (ws && ws.path) || 'D:/Vibe');
-        if (choice.modelId) {
-          try { await acpSetModel(created.sessionId, choice.modelId); } catch {}
+        if (choice.modelId || choice.effort) {
+          try { await acpSetModel(created.sessionId, choice.modelId, choice.effort); } catch {}
         }
         state.newDraft = '';
         openSession(created);
