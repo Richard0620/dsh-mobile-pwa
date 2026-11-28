@@ -10,6 +10,9 @@ const ACP_THOUGHT_LEVELS = [
 ];
 
 const ACP_PRESET_MODELS = [
+  { agentId: 'agy', id: 'gemini-pro-orchestrator-neon', hasLevels: false, label: 'Orchestrator (Neon)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-pro-orchestrator', hasLevels: false, label: 'Orchestrator (Carbon)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-pro-orchestrator-argon', hasLevels: false, label: 'Orchestrator (Argon)', sub: 'Antigravity · 额度：—' },
   { agentId: 'agy', id: 'gemini-4-neon', hasLevels: true, label: 'Gemini 4 Neon', sub: 'Antigravity · 额度：—' },
   { agentId: 'agy', id: 'gemini-4-carbon', hasLevels: true, label: 'Gemini 4 Carbon', sub: 'Antigravity · 额度：—' },
   { agentId: 'agy', id: 'gemini-4-argon', hasLevels: true, label: 'Gemini 4 Argon', sub: 'Antigravity · 额度：—' },
@@ -17,7 +20,6 @@ const ACP_PRESET_MODELS = [
   { agentId: 'agy', id: 'gemini-3.8-flash', hasLevels: true, label: 'Gemini 3.8 Flash', sub: 'Antigravity · 额度：—' },
   { agentId: 'agy', id: 'claude-opus-5-5', hasLevels: true, label: 'Claude Opus 5.5', sub: 'Antigravity · 额度：—' },
   { agentId: 'agy', id: 'claude-sonnet-5-5', hasLevels: true, label: 'Claude Sonnet 5.5', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-pro-orchestrator-neon', hasLevels: false, label: 'Orchestrator (Neon)', sub: 'Antigravity · 额度：—' },
   { agentId: 'dsh', id: '', hasLevels: false, label: 'DSH (ACP)', sub: 'DeepSeek · 额度：—' },
 ];
 
