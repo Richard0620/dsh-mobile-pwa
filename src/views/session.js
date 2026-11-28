@@ -17,7 +17,7 @@ import { renderStopCard, revealStopCard, stopSummaryItem } from '../features/sto
 import { renderSubagentBar, subagentBarItem } from '../features/subagents.js';
 import { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } from '../features/queue-cards.js';
 import { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } from '../features/session-actions.js';
-import { acpSend, acpUploadAttachment, isAcpSession } from '../features/acp.js';
+import { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } from '../features/acp.js';
 import { loadMessages, refreshAll } from '../features/sync.js';
 
 function repaintSessionKeepingScroll() {
@@ -817,22 +817,29 @@ function renderSession(wrap) {
     const map = {
       'workspace-write': { icon:'🛡', short:'写入', label:'工作区写入', desc:'可写工作区和临时目录；越权操作需要审批' },
       'danger-full-access': { icon:'🔓', short:'全权', label:'完全访问', desc:'不再逐次审批，可直接读写任意路径（危险）' },
-      'auto': { icon:'🤖', short:'自动', label:'自动审查', desc:'由 Auto review 按每次工具调用决定' },
+      'auto': { icon:'🤖', short:'自动', label:'自动模式', desc:'安全编辑与命令自动通过，高风险仍询问' },
+      'default': { icon:'🛡', short:'默认', label:'默认询问', desc:'编辑与命令按权限策略询问确认' },
+      'accept-edits': { icon:'✎', short:'改写', label:'自动改写', desc:'工作区文件修改免询问，命令仍询问' },
+      'plan': { icon:'📝', short:'规划', label:'仅规划', desc:'先做分析与规划，不直接执行修改' },
       'custom': { icon:'🛡', short:'自定义', label:'自定义', desc:'当前沙箱/审批组合不在预设表里' },
     };
     return map[name] || { icon:'🛡', short:name ? String(name).slice(0, 4) : '权限', label:name || '未知', desc:'' };
   };
   const permBtn = el('button', { type:'button', class:'chip2 permchip', title:'调整会话权限', onclick: () => openPermissionPicker() });
   function paintPerm() {
+    if (isAcpSession(state.sessionId)) {
+      const hasModes = Array.isArray(state.acpModeOptions) && state.acpModeOptions.length > 0;
+      permBtn.style.display = hasModes ? '' : 'none';
+      if (!hasModes) return;
+    }
     const m = permMeta(state.permCurrent);
-    const danger = state.permCurrent === 'danger-full-access';
+    const danger = state.permCurrent === 'danger-full-access' || state.permCurrent === 'auto';
     const icon = danger ? NAV_ICONS.unlock : NAV_ICONS.shield;
     permBtn.innerHTML = `<span class="ci">${icon}</span><b>${m.short}</b>`;
     permBtn.title = '会话权限：' + m.label;
     permBtn.classList.toggle('danger', danger);
   }
   const chips = el('div', { class:'chips' }, modelRow, effortRow, permBtn);
-  if (isAcpSession(state.sessionId)) permBtn.style.display = 'none';
   paintPerm();
   async function choosePermission(name, label) {
     if (name === 'danger-full-access') {
@@ -870,6 +877,25 @@ function renderSession(wrap) {
   }
   function openPermissionPicker() {
     const cur = state.permCurrent || '';
+    if (isAcpSession(state.sessionId)) {
+      const modes = state.acpModeOptions || [];
+      if (!modes.length) { toast('当前会话不支持切换权限模式'); return; }
+      openSheet(modes.map(o => ({
+        label: permMeta(o.value).label !== '未知' ? permMeta(o.value).label : o.name,
+        sub: o.description || '',
+        icon: permMeta(o.value).icon,
+        checked: cur === o.value,
+        run: async () => {
+          try {
+            await acpSetMode(state.sessionId, o.value);
+            state.permCurrent = o.value;
+            paintPerm();
+            toast('已切换到：' + (permMeta(o.value).label !== '未知' ? permMeta(o.value).label : o.name));
+          } catch (e) { toast('切换模式失败：' + (e.message || e)); }
+        },
+      })), '会话权限 · ' + (permMeta(cur).label || cur || '默认'));
+      return;
+    }
     const opts = [
       { value:'workspace-write', icon:'🛡', label:'工作区写入', desc:'可写工作区和临时目录；越权操作需要审批' },
       { value:'danger-full-access', icon:'🔓', label:'完全访问', desc:'不再逐次审批，可直接读写任意路径（危险）' },
@@ -934,7 +960,7 @@ function renderSession(wrap) {
   resetUi({ sessionId: state.sessionId, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
-    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, paintMeta, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
   if (isAcpSession(state.sessionId)) paintMeta();
 
   // 首次绘制必须等 wrap 挂进 #root 之后：render() 在 renderSession 返回后才 append，

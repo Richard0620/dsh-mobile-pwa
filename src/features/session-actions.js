@@ -493,6 +493,11 @@ async function loadModel() {
       const b = ui.modelEl.querySelector('b');
       if (b) b.textContent = String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
     }
+    if (isAcpSession(state.sessionId)) {
+      state.acpModeOptions = r.modeOptions || [];
+      if (r.modeCurrent !== undefined) state.permCurrent = r.modeCurrent;
+      try { ui.paintPerm?.(); } catch {}
+    }
     if (ui.effortEl) {
       const effort = cur && cur.reasoningEffort;
       if (isAcpSession(state.sessionId) && !effort) {

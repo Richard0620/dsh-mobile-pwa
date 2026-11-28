@@ -6,7 +6,7 @@ import { api } from '../core/api.js';
 import { openSheet, sheetIconSVG } from '../components/sheet.js';
 import { heroBackHeader } from '../components/chrome.js';
 import { createWorkspaceAt, openWorkspacePicker } from '../features/session-actions.js';
-import { ACP_PRESET_MODELS, acpSetModel, acpToken, createAcpTask } from '../features/acp.js';
+import { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, createAcpTask } from '../features/acp.js';
 import { openSession, refreshAll } from '../features/sync.js';
 
 function renderNewSession(wrap) {
@@ -61,8 +61,23 @@ function renderNewSession(wrap) {
         label: m.label,
         sub: m.sub,
         icon: m.agentId === 'agy' ? '✨' : '🤖',
-        checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id && (curChoice.effort || '') === (m.effort || ''),
-        run: () => { state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: m.effort || '', label: m.label }; render(); },
+        checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id,
+        run: () => {
+          if (!m.hasLevels) {
+            state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: '', label: m.label };
+            render();
+            return;
+          }
+          openSheet(ACP_THOUGHT_LEVELS.map(lv => ({
+            label: lv.label,
+            icon: '·',
+            checked: curChoice.modelId === m.id && (curChoice.effort || 'high') === lv.id,
+            run: () => {
+              state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: lv.id, label: `${m.label} · ${lv.label}` };
+              render();
+            },
+          })), `思考强度 · ${m.label}`);
+        },
       })),
     ];
     openSheet(items, '选择模型（先选工作区 → 再选模型）');

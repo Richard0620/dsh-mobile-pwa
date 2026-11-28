@@ -2,14 +2,23 @@ import { state } from '../core/state.js';
 
 const ACP_TOKEN_KEY = 'dsh.acp.token';
 
+const ACP_THOUGHT_LEVELS = [
+  { id: 'low', label: 'Low' },
+  { id: 'medium', label: 'Medium' },
+  { id: 'high', label: 'High' },
+  { id: 'xhigh', label: 'Extra' },
+];
+
 const ACP_PRESET_MODELS = [
-  { agentId: 'agy', id: '', effort: '', label: 'Gemini (默认)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-neon', effort: 'medium', label: 'Gemini 4 Neon (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-neon', effort: 'high', label: 'Gemini 4 Neon (High)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-carbon', effort: 'medium', label: 'Gemini 4 Carbon (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'gemini-4-hydrogen', effort: 'medium', label: 'Gemini 4 Hydrogen (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'agy', id: 'claude-sonnet-5-5', effort: 'medium', label: 'Claude Sonnet 5.5 (Medium)', sub: 'Antigravity · 额度：—' },
-  { agentId: 'dsh', id: '', effort: '', label: 'DSH (ACP)', sub: 'DeepSeek · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-neon', hasLevels: true, label: 'Gemini 4 Neon', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-carbon', hasLevels: true, label: 'Gemini 4 Carbon', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-argon', hasLevels: true, label: 'Gemini 4 Argon', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-hydrogen', hasLevels: true, label: 'Gemini 4 Hydrogen', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-3.8-flash', hasLevels: true, label: 'Gemini 3.8 Flash', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'claude-opus-5-5', hasLevels: true, label: 'Claude Opus 5.5', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'claude-sonnet-5-5', hasLevels: true, label: 'Claude Sonnet 5.5', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-pro-orchestrator-neon', hasLevels: false, label: 'Orchestrator (Neon)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'dsh', id: '', hasLevels: false, label: 'DSH (ACP)', sub: 'DeepSeek · 额度：—' },
 ];
 
 if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() => {
@@ -157,6 +166,13 @@ async function acpTaskMeta(sid) {
       }));
   const curModel = (modelOpt && modelOpt.currentValue) || (t && t.model) || '';
   const curEffort = (effortOpt && effortOpt.currentValue) || '';
+  const modeOpt = opts.find(o => o && o.id === 'mode');
+  const modeOptions = ((modeOpt && modeOpt.options) || []).map(o => ({
+    value: o.value || o.id,
+    name: o.name || o.label || o.value || o.id,
+    description: o.description || '',
+  }));
+  const modeCurrent = (modeOpt && modeOpt.currentValue) || (t && t.mode) || '';
   return {
     groups: [{ id: 'acp', name: '额度：—', models: rawModels }],
     current: {
@@ -165,7 +181,17 @@ async function acpTaskMeta(sid) {
       reasoningEffort: curEffort,
       effortConfigId: effortOpt ? effortOpt.id : '',
     },
+    modeOptions,
+    modeCurrent,
   };
+}
+
+async function acpSetMode(sid, value) {
+  const taskId = acpTaskIdOf(sid);
+  return acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/mode`, {
+    method: 'PUT',
+    body: { value },
+  });
 }
 
 async function acpSetModel(sid, modelId, reasoningEffort, effortConfigId = '') {
@@ -365,6 +391,7 @@ async function loadAcpSubagentMessages(childSid) {
 
 export {
   ACP_PRESET_MODELS,
+  ACP_THOUGHT_LEVELS,
   ACP_TOKEN_KEY,
   acpApi,
   acpCancel,
@@ -372,6 +399,7 @@ export {
   acpOpenStream,
   acpRespondPermission,
   acpSend,
+  acpSetMode,
   acpSetModel,
   acpTaskIdOf,
   acpTaskMeta,
