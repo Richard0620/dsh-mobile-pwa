@@ -820,10 +820,10 @@ function renderSession(wrap) {
     const map = {
       'workspace-write': { icon:'🛡', short:'写入', label:'工作区写入', desc:'可写工作区和临时目录；越权操作需要审批' },
       'danger-full-access': { icon:'🔓', short:'全权', label:'完全访问', desc:'不再逐次审批，可直接读写任意路径（危险）' },
-      'auto': { icon:'🤖', short:'自动', label:'自动模式', desc:'安全编辑与命令自动通过，高风险仍询问' },
-      'default': { icon:'🛡', short:'默认', label:'默认询问', desc:'编辑与命令按权限策略询问确认' },
-      'accept-edits': { icon:'✎', short:'改写', label:'自动改写', desc:'工作区文件修改免询问，命令仍询问' },
-      'plan': { icon:'📝', short:'规划', label:'仅规划', desc:'先做分析与规划，不直接执行修改' },
+      'auto': { icon:'🔓', short:'自动', label:'自动模式', desc:'改文件与安全命令自动通过，高危或不可逆操作才询问' },
+      'default': { icon:'🛡', short:'默认', label:'默认询问', desc:'改文件与跑命令都要你逐次确认（最稳）' },
+      'accept-edits': { icon:'✎', short:'改写', label:'自动改写', desc:'改工作区文件自动通过，跑终端命令仍需确认' },
+      'plan': { icon:'ⓘ', short:'规划', label:'仅规划', desc:'只做分析与规划，不直接改文件或执行修改' },
       'custom': { icon:'🛡', short:'自定义', label:'自定义', desc:'当前沙箱/审批组合不在预设表里' },
     };
     return map[name] || { icon:'🛡', short:name ? String(name).slice(0, 4) : '权限', label:name || '未知', desc:'' };
@@ -883,20 +883,24 @@ function renderSession(wrap) {
     if (isAcpSession(state.sessionId)) {
       const modes = state.acpModeOptions || [];
       if (!modes.length) { toast('当前会话不支持切换权限模式'); return; }
-      openSheet(modes.map(o => ({
-        label: permMeta(o.value).label !== '未知' ? permMeta(o.value).label : o.name,
-        sub: o.description || '',
-        icon: permMeta(o.value).icon,
-        checked: cur === o.value,
-        run: async () => {
-          try {
-            await acpSetMode(state.sessionId, o.value);
-            state.permCurrent = o.value;
-            paintPerm();
-            toast('已切换到：' + (permMeta(o.value).label !== '未知' ? permMeta(o.value).label : o.name));
-          } catch (e) { toast('切换模式失败：' + (e.message || e)); }
-        },
-      })), '会话权限 · ' + (permMeta(cur).label || cur || '默认'));
+      openSheet(modes.map(o => {
+        const meta = permMeta(o.value);
+        const title = meta.label !== '未知' ? meta.label : o.name;
+        return {
+          label: title,
+          sub: meta.desc || o.description || '',
+          icon: meta.icon,
+          checked: cur === o.value,
+          run: async () => {
+            try {
+              await acpSetMode(state.sessionId, o.value);
+              state.permCurrent = o.value;
+              paintPerm();
+              toast('已切换到：' + title);
+            } catch (e) { toast('切换模式失败：' + (e.message || e)); }
+          },
+        };
+      }), '会话权限 · ' + (permMeta(cur).label || cur || '默认'));
       return;
     }
     const opts = [

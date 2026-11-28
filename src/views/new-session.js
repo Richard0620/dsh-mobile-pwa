@@ -66,12 +66,12 @@ function renderNewSession(wrap) {
   };
   const modelChip = el('button', { class:'chip2' + (!isNative ? ' on' : ''), title:'选择对话模型', onclick: () => {
     const items = [
-      { label:'DSH 原生', sub:'桌面宿主会话 · 额度：—', icon:'💬', checked: isNative,
+      { label:'DSH 原生', sub:'桌面宿主会话 · 额度：—', icon:'⌘', checked: isNative,
         run: () => { state.newModelChoice = { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' }; render(); } },
       ...ACP_PRESET_MODELS.map(m => ({
         label: m.label,
         sub: m.sub,
-        icon: m.agentId === 'agy' ? '✨' : '🤖',
+        icon: m.agentId === 'agy' ? '◈' : '⌘',
         checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id,
         run: () => {
           if (!m.hasLevels) {
@@ -84,7 +84,7 @@ function renderNewSession(wrap) {
       })),
     ];
     openSheet(items, '选择模型（先选工作区 → 再选模型）');
-  }}, el('span', { class:'ci', text: curChoice.agentId === 'agy' ? '✨' : curChoice.agentId === 'dsh' ? '🤖' : '💬' }),
+  }}, el('span', { class:'ci', html: sheetIconSVG(curChoice.agentId === 'agy' ? 'spark' : 'term') }),
     el('b', { text: curChoice.label || 'DSH 原生' }));
 
   const sendBtn = el('button', { class:'send', text:'↑', title:'创建会话并发送', disabled: true,
