@@ -126,7 +126,7 @@
     padding:12px 14px calc(14px + var(--safe-b))}
   .newta{width:100%;min-height:132px;max-height:46vh;resize:none;box-sizing:border-box;
     border:1px solid var(--line);border-radius:18px;background:var(--card);color:var(--fg);
-    padding:14px 15px;font-family:inherit;font-size:15.5px;line-height:1.55;outline:none;
+    padding:14px 15px;font-family:inherit;font-size:16px;line-height:1.55;outline:none;
     caret-color:var(--accent)}
   .newta::placeholder{color:var(--dim)}
   .newta:focus{border-color:color-mix(in srgb,var(--accent) 38%,var(--line))}

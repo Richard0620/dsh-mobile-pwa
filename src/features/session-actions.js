@@ -545,7 +545,8 @@ function pickEffort(provider, m) {
 async function applyModel(provider, model, reasoningEffort) {
   try {
     if (isAcpSession(state.sessionId)) {
-      await acpSetModel(state.sessionId, model, reasoningEffort);
+      const effCfg = state.modelMeta && state.modelMeta.effortConfigId;
+      await acpSetModel(state.sessionId, model, reasoningEffort, effCfg);
     } else {
       await api('/api/mobile/v1/session/select-model', { method:'POST', body: {
         sessionId: state.sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}),

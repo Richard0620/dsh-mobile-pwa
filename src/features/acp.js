@@ -139,7 +139,7 @@ async function acpTaskMeta(sid) {
   const t = await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
   const opts = Array.isArray(t && t.configOptions) ? t.configOptions : [];
   const modelOpt = opts.find(o => o && o.id === 'model');
-  const effortOpt = opts.find(o => o && (o.id === 'reasoning_effort' || o.id === 'thinking'));
+  const effortOpt = opts.find(o => o && (o.id === 'thought_level' || o.id === 'reasoning_effort' || o.id === 'thinking'));
   const efforts = ((effortOpt && effortOpt.options) || []).map(o => ({
     id: o.value || o.id,
     name: o.name || o.label || o.value || o.id,
@@ -159,11 +159,16 @@ async function acpTaskMeta(sid) {
   const curEffort = (effortOpt && effortOpt.currentValue) || '';
   return {
     groups: [{ id: 'acp', name: '额度：—', models: rawModels }],
-    current: { provider: 'acp', model: curModel, reasoningEffort: curEffort },
+    current: {
+      provider: 'acp',
+      model: curModel,
+      reasoningEffort: curEffort,
+      effortConfigId: effortOpt ? effortOpt.id : '',
+    },
   };
 }
 
-async function acpSetModel(sid, modelId, reasoningEffort) {
+async function acpSetModel(sid, modelId, reasoningEffort, effortConfigId = '') {
   const taskId = acpTaskIdOf(sid);
   if (modelId) {
     await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/model`, {
@@ -172,7 +177,14 @@ async function acpSetModel(sid, modelId, reasoningEffort) {
     });
   }
   if (reasoningEffort) {
-    await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/reasoning-effort`, {
+    let cfgId = effortConfigId;
+    if (!cfgId) {
+      const t = await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}`).catch(() => null);
+      const opts = Array.isArray(t && t.configOptions) ? t.configOptions : [];
+      const found = opts.find(o => o && (o.id === 'thought_level' || o.id === 'reasoning_effort' || o.id === 'thinking'));
+      cfgId = (found && found.id) || 'reasoning_effort';
+    }
+    await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/config/${encodeURIComponent(cfgId)}`, {
       method: 'PUT',
       body: { value: reasoningEffort },
     });
