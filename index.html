@@ -4687,6 +4687,13 @@ if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() 
   }
 })();
 
+function acpModelSupportsLevel(modelId) {
+  const id = String(modelId || '').trim().toLowerCase();
+  if (!id) return false;
+  if (id.startsWith('gemini-pro-orchestrator') || id.startsWith('gpt-oss-')) return false;
+  return true;
+}
+
 function normPath(p) {
   return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
@@ -4811,18 +4818,21 @@ async function acpTaskMeta(sid) {
     name: o.name || o.label || o.value || o.id,
   }));
   const rawModels = (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length)
-    ? modelOpt.options.map(o => ({
-        id: o.value || o.id,
-        name: o.name || o.label || o.value || o.id,
-        reasoning: efforts.length ? { efforts } : undefined,
-      }))
+    ? modelOpt.options.map(o => {
+        const id = o.value || o.id;
+        return {
+          id,
+          name: o.name || o.label || id,
+          reasoning: (efforts.length && acpModelSupportsLevel(id)) ? { efforts } : undefined,
+        };
+      })
     : ACP_PRESET_MODELS.filter(m => m.id).map(m => ({
         id: m.id,
         name: m.label,
-        reasoning: efforts.length ? { efforts } : undefined,
+        reasoning: (efforts.length && acpModelSupportsLevel(m.id)) ? { efforts } : undefined,
       }));
   const curModel = (modelOpt && modelOpt.currentValue) || (t && t.model) || '';
-  const curEffort = (effortOpt && effortOpt.currentValue) || '';
+  const curEffort = acpModelSupportsLevel(curModel) ? ((effortOpt && effortOpt.currentValue) || '') : '';
   const modeOpt = opts.find(o => o && o.id === 'mode');
   const modeOptions = ((modeOpt && modeOpt.options) || []).map(o => ({
     value: o.value || o.id,
@@ -5045,7 +5055,7 @@ async function loadAcpSubagentMessages(childSid) {
   const evRes = await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/events?thinking=0&limit=150`);
   return acpEventsToMessages((evRes && evRes.events) || []);
 }
-return { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, ACP_TOKEN_KEY, acpApi, acpCancel, acpEventsToMessages, acpOpenStream, acpRespondPermission, acpSend, acpSetMode, acpSetModel, acpTaskIdOf, acpTaskMeta, acpToken, acpUploadAttachment, createAcpTask, isAcpSession, loadAcpSessionData, loadAcpSubagentMessages, loadAcpSubagentsFor, loadAcpTasks, normPath, setAcpToken };
+return { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, ACP_TOKEN_KEY, acpApi, acpCancel, acpEventsToMessages, acpModelSupportsLevel, acpOpenStream, acpRespondPermission, acpSend, acpSetMode, acpSetModel, acpTaskIdOf, acpTaskMeta, acpToken, acpUploadAttachment, createAcpTask, isAcpSession, loadAcpSessionData, loadAcpSubagentMessages, loadAcpSubagentsFor, loadAcpTasks, normPath, setAcpToken };
 })();
 
 // === src/features/steps.js ===
@@ -6142,7 +6152,11 @@ async function loadModel() {
     state.model = label;
     if (ui.modelEl) {
       const b = ui.modelEl.querySelector('b');
-      if (b) b.textContent = String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+      if (b) {
+        b.textContent = isAcpSession(state.sessionId)
+          ? String(label || '模型')
+          : String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+      }
     }
     if (isAcpSession(state.sessionId)) {
       state.acpModeOptions = r.modeOptions || [];
@@ -6150,12 +6164,11 @@ async function loadModel() {
       try { ui.paintPerm?.(); } catch {}
     }
     if (ui.effortEl) {
-      const effort = cur && cur.reasoningEffort;
-      if (isAcpSession(state.sessionId) && !effort) {
+      if (isAcpSession(state.sessionId)) {
         ui.effortEl.style.display = 'none';
       } else {
         ui.effortEl.style.display = '';
-        ui.effortEl.textContent = effort || '推理';
+        ui.effortEl.textContent = (cur && cur.reasoningEffort) || '推理';
       }
     }
   } catch {}
@@ -7912,18 +7925,16 @@ function renderNewSession(wrap) {
     el('span', { class:'ci', html:sheetIconSVG('git') }),
     el('b', { text: state.newIsolate ? '隔离工作树' : '共享工作区' }));
 
-  // 第二步：选模型（合并 DSH 原生与 Antigravity / DSH ACP，带额度预留位）
+  // 第二步：选模型（合并 DSH 原生与 Antigravity / DSH ACP；支持 Level 时两步选完并合并标注在芯片上）
   const curChoice = state.newModelChoice || { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' };
   const isNative = !curChoice.agentId || curChoice.agentId === 'native';
-  const matchedPreset = ACP_PRESET_MODELS.find(m => m.agentId === curChoice.agentId && m.id === curChoice.modelId);
-  const canPickLevel = !!(matchedPreset && matchedPreset.hasLevels);
   const pickNewLevel = (m) => {
     openSheet(ACP_THOUGHT_LEVELS.map(lv => ({
       label: lv.label,
       icon: '·',
       checked: curChoice.modelId === m.id && (curChoice.effort || 'high') === lv.id,
       run: () => {
-        state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: lv.id, label: m.label };
+        state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: lv.id, label: `${m.label} · ${lv.label}` };
         render();
       },
     })), `思考强度 · ${m.label}`);
@@ -7943,8 +7954,6 @@ function renderNewSession(wrap) {
             render();
             return;
           }
-          state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: curChoice.effort || 'high', label: m.label };
-          render();
           pickNewLevel(m);
         },
       })),
@@ -7952,11 +7961,6 @@ function renderNewSession(wrap) {
     openSheet(items, '选择模型（先选工作区 → 再选模型）');
   }}, el('span', { class:'ci', text: curChoice.agentId === 'agy' ? '✨' : curChoice.agentId === 'dsh' ? '🤖' : '💬' }),
     el('b', { text: curChoice.label || 'DSH 原生' }));
-  const lvObj = ACP_THOUGHT_LEVELS.find(l => l.id === (curChoice.effort || 'high'));
-  const levelChip = canPickLevel
-    ? el('button', { class:'chip2 on', title:'选择思考强度 (Level)', onclick: () => pickNewLevel(matchedPreset) },
-        el('b', { text: (lvObj && lvObj.label) || 'High' }))
-    : null;
 
   const sendBtn = el('button', { class:'send', text:'↑', title:'创建会话并发送', disabled: true,
     onclick: () => submit() });
@@ -8006,7 +8010,7 @@ function renderNewSession(wrap) {
   wrap.append(el('div', { class:'newpage' },
     el('div', { class:'newbox' },
       ta,
-      el('div', { class:'newchips' }, wsChip, modelChip, levelChip, isNative ? isoChip : null, el('span', { style:'flex:1' }), sendBtn),
+      el('div', { class:'newchips' }, wsChip, modelChip, isNative ? isoChip : null, el('span', { style:'flex:1' }), sendBtn),
       el('div', { class:'newhint', text: state.newIsolate
         ? '会在独立工作树里开会话，改完再合并；适合实验性改动'
         : '直接在当前工作区里开会话；⌘/Ctrl + Enter 也能发' }))));
@@ -8819,12 +8823,15 @@ function renderSession(wrap) {
   const wsSel = workspaceOf(state.sessionId);
   const wsName = (wsSel && (wsSel.title || wsSel.path)) ||
     (state.sessionCwd ? String(state.sessionCwd).split(/[\\/]/).filter(Boolean).pop() : '工作区');
-  const modelShort = String(state.model || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+  const modelShort = isAcpSession(state.sessionId)
+    ? String(state.model || '模型')
+    : String(state.model || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
   const effortNow = (state.modelMeta && state.modelMeta.reasoningEffort) || '推理';
   const modelRow = el('button', { class:'chip2', onclick: () => openModelPicker() },
     el('span', { class:'ci', html:NAV_ICONS.model }), el('b', { text: modelShort }));
   const effortRow = el('button', { class:'chip2', onclick: () => openModelPicker() },
     el('b', { text: effortNow }));
+  if (isAcpSession(state.sessionId)) effortRow.style.display = 'none';
 
 
   // 中断运行：正在跑的时候才出现

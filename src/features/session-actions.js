@@ -491,7 +491,11 @@ async function loadModel() {
     state.model = label;
     if (ui.modelEl) {
       const b = ui.modelEl.querySelector('b');
-      if (b) b.textContent = String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+      if (b) {
+        b.textContent = isAcpSession(state.sessionId)
+          ? String(label || '模型')
+          : String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+      }
     }
     if (isAcpSession(state.sessionId)) {
       state.acpModeOptions = r.modeOptions || [];
@@ -499,12 +503,11 @@ async function loadModel() {
       try { ui.paintPerm?.(); } catch {}
     }
     if (ui.effortEl) {
-      const effort = cur && cur.reasoningEffort;
-      if (isAcpSession(state.sessionId) && !effort) {
+      if (isAcpSession(state.sessionId)) {
         ui.effortEl.style.display = 'none';
       } else {
         ui.effortEl.style.display = '';
-        ui.effortEl.textContent = effort || '推理';
+        ui.effortEl.textContent = (cur && cur.reasoningEffort) || '推理';
       }
     }
   } catch {}

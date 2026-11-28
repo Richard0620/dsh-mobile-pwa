@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acpEventsToMessages, normPath } from '../src/features/acp.js';
+import { acpEventsToMessages, acpModelSupportsLevel, normPath } from '../src/features/acp.js';
+
+test('acpModelSupportsLevel rejects orchestrator and gpt-oss models', () => {
+  assert.equal(acpModelSupportsLevel('gemini-pro-orchestrator-neon'), false);
+  assert.equal(acpModelSupportsLevel('gemini-pro-orchestrator'), false);
+  assert.equal(acpModelSupportsLevel('gpt-oss-120b-medium'), false);
+  assert.equal(acpModelSupportsLevel('gemini-4-neon'), true);
+  assert.equal(acpModelSupportsLevel('claude-sonnet-5-5'), true);
+});
 
 test('normPath normalizes Windows and POSIX workspace paths', () => {
   assert.equal(normPath('D:\\Vibe\\PWA\\pwa\\'), 'd:/vibe/pwa/pwa');

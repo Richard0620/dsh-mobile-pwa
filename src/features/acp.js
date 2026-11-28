@@ -32,6 +32,13 @@ if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() 
   }
 })();
 
+function acpModelSupportsLevel(modelId) {
+  const id = String(modelId || '').trim().toLowerCase();
+  if (!id) return false;
+  if (id.startsWith('gemini-pro-orchestrator') || id.startsWith('gpt-oss-')) return false;
+  return true;
+}
+
 function normPath(p) {
   return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
@@ -156,18 +163,21 @@ async function acpTaskMeta(sid) {
     name: o.name || o.label || o.value || o.id,
   }));
   const rawModels = (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length)
-    ? modelOpt.options.map(o => ({
-        id: o.value || o.id,
-        name: o.name || o.label || o.value || o.id,
-        reasoning: efforts.length ? { efforts } : undefined,
-      }))
+    ? modelOpt.options.map(o => {
+        const id = o.value || o.id;
+        return {
+          id,
+          name: o.name || o.label || id,
+          reasoning: (efforts.length && acpModelSupportsLevel(id)) ? { efforts } : undefined,
+        };
+      })
     : ACP_PRESET_MODELS.filter(m => m.id).map(m => ({
         id: m.id,
         name: m.label,
-        reasoning: efforts.length ? { efforts } : undefined,
+        reasoning: (efforts.length && acpModelSupportsLevel(m.id)) ? { efforts } : undefined,
       }));
   const curModel = (modelOpt && modelOpt.currentValue) || (t && t.model) || '';
-  const curEffort = (effortOpt && effortOpt.currentValue) || '';
+  const curEffort = acpModelSupportsLevel(curModel) ? ((effortOpt && effortOpt.currentValue) || '') : '';
   const modeOpt = opts.find(o => o && o.id === 'mode');
   const modeOptions = ((modeOpt && modeOpt.options) || []).map(o => ({
     value: o.value || o.id,
@@ -398,6 +408,7 @@ export {
   acpApi,
   acpCancel,
   acpEventsToMessages,
+  acpModelSupportsLevel,
   acpOpenStream,
   acpRespondPermission,
   acpSend,

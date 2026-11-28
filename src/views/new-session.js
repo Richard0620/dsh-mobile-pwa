@@ -50,18 +50,16 @@ function renderNewSession(wrap) {
     el('span', { class:'ci', html:sheetIconSVG('git') }),
     el('b', { text: state.newIsolate ? '隔离工作树' : '共享工作区' }));
 
-  // 第二步：选模型（合并 DSH 原生与 Antigravity / DSH ACP，带额度预留位）
+  // 第二步：选模型（合并 DSH 原生与 Antigravity / DSH ACP；支持 Level 时两步选完并合并标注在芯片上）
   const curChoice = state.newModelChoice || { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' };
   const isNative = !curChoice.agentId || curChoice.agentId === 'native';
-  const matchedPreset = ACP_PRESET_MODELS.find(m => m.agentId === curChoice.agentId && m.id === curChoice.modelId);
-  const canPickLevel = !!(matchedPreset && matchedPreset.hasLevels);
   const pickNewLevel = (m) => {
     openSheet(ACP_THOUGHT_LEVELS.map(lv => ({
       label: lv.label,
       icon: '·',
       checked: curChoice.modelId === m.id && (curChoice.effort || 'high') === lv.id,
       run: () => {
-        state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: lv.id, label: m.label };
+        state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: lv.id, label: `${m.label} · ${lv.label}` };
         render();
       },
     })), `思考强度 · ${m.label}`);
@@ -81,8 +79,6 @@ function renderNewSession(wrap) {
             render();
             return;
           }
-          state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: curChoice.effort || 'high', label: m.label };
-          render();
           pickNewLevel(m);
         },
       })),
@@ -90,11 +86,6 @@ function renderNewSession(wrap) {
     openSheet(items, '选择模型（先选工作区 → 再选模型）');
   }}, el('span', { class:'ci', text: curChoice.agentId === 'agy' ? '✨' : curChoice.agentId === 'dsh' ? '🤖' : '💬' }),
     el('b', { text: curChoice.label || 'DSH 原生' }));
-  const lvObj = ACP_THOUGHT_LEVELS.find(l => l.id === (curChoice.effort || 'high'));
-  const levelChip = canPickLevel
-    ? el('button', { class:'chip2 on', title:'选择思考强度 (Level)', onclick: () => pickNewLevel(matchedPreset) },
-        el('b', { text: (lvObj && lvObj.label) || 'High' }))
-    : null;
 
   const sendBtn = el('button', { class:'send', text:'↑', title:'创建会话并发送', disabled: true,
     onclick: () => submit() });
@@ -144,7 +135,7 @@ function renderNewSession(wrap) {
   wrap.append(el('div', { class:'newpage' },
     el('div', { class:'newbox' },
       ta,
-      el('div', { class:'newchips' }, wsChip, modelChip, levelChip, isNative ? isoChip : null, el('span', { style:'flex:1' }), sendBtn),
+      el('div', { class:'newchips' }, wsChip, modelChip, isNative ? isoChip : null, el('span', { style:'flex:1' }), sendBtn),
       el('div', { class:'newhint', text: state.newIsolate
         ? '会在独立工作树里开会话，改完再合并；适合实验性改动'
         : '直接在当前工作区里开会话；⌘/Ctrl + Enter 也能发' }))));

@@ -798,12 +798,15 @@ function renderSession(wrap) {
   const wsSel = workspaceOf(state.sessionId);
   const wsName = (wsSel && (wsSel.title || wsSel.path)) ||
     (state.sessionCwd ? String(state.sessionCwd).split(/[\\/]/).filter(Boolean).pop() : '工作区');
-  const modelShort = String(state.model || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+  const modelShort = isAcpSession(state.sessionId)
+    ? String(state.model || '模型')
+    : String(state.model || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
   const effortNow = (state.modelMeta && state.modelMeta.reasoningEffort) || '推理';
   const modelRow = el('button', { class:'chip2', onclick: () => openModelPicker() },
     el('span', { class:'ci', html:NAV_ICONS.model }), el('b', { text: modelShort }));
   const effortRow = el('button', { class:'chip2', onclick: () => openModelPicker() },
     el('b', { text: effortNow }));
+  if (isAcpSession(state.sessionId)) effortRow.style.display = 'none';
 
 
   // 中断运行：正在跑的时候才出现
