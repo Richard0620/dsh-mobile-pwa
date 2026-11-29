@@ -4715,6 +4715,16 @@ function formatQuotaSub(kind, q = state.quota) {
   }
   const gp = q && q.geminiPool;
   if (gp && gp.running) {
+    if (Array.isArray(gp.accounts) && gp.accounts.length) {
+      const gPcts = gp.accounts.map(a => a.geminiPct).filter(v => v != null);
+      const cPcts = gp.accounts.map(a => a.claudePct).filter(v => v != null);
+      const parts = [
+        `${gp.activeCount || gp.accounts.length} 账号`,
+        gPcts.length ? `Gemini ${gPcts.map(v => `${v}%`).join('/')}` : '',
+        cPcts.length ? `Claude ${cPcts.map(v => `${v}%`).join('/')}` : '',
+      ].filter(Boolean);
+      if (parts.length > 1) return parts.join(' · ');
+    }
     return gp.accountCount > 0
       ? `账号池：${gp.activeCount}/${gp.accountCount} 在线`
       : '账号池：已启动（未登录账号）';
@@ -6216,17 +6226,22 @@ function openModelPicker() {
   const groups = state.modelGroups || [];
   if (!groups.length) { toast('这个会话拿不到模型列表'); return; }
   const cur = state.modelMeta || null;
+  const isAcp = isAcpSession(state.sessionId);
+  const sess = isAcp ? (state.acpSessions || []).find(x => x.sessionId === state.sessionId) : null;
+  const isDsh = (sess && sess.acpAgentId === 'dsh') || groups.some(g => (g.models || []).some(m => /^deepseek/i.test(m.name || m.id || '')));
+  const qSub = isAcp ? formatQuotaSub(isDsh ? 'dsh' : 'agy') : '';
   const items = [];
   for (const g of groups) {
     for (const m of (g.models || [])) {
       const isCur = !!(cur && cur.provider === g.id && cur.model === m.id);
-      // 同一模型在两个来源下会重复出现：副标题写清来源，当前项打勾，避免「四个一样的选项」
-      const isAcp = isAcpSession(state.sessionId);
-      const qSub = isAcp ? formatQuotaSub(String(state.sessionId).includes('dsh') ? 'dsh' : (g.id === 'acp' && String(m.id).startsWith('deepseek') ? 'dsh' : 'agy')) : '';
-      const sub = [qSub || g.name || g.id, isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
-        .filter(Boolean).join(' · ');
+      const label = m.name || m.id;
+      let channel = g.name || g.id;
+      if (/^DeepSeek Account\//i.test(label)) channel = 'DeepSeek 官网账号';
+      else if (/^DeepSeek\//i.test(label)) channel = 'API Key 计费';
+      else if (isAcp) channel = (m.reasoning && m.reasoning.efforts && m.reasoning.efforts.length) ? '可选思考强度' : '自动调度';
+      const sub = [channel, isCur && cur.reasoningEffort ? cur.reasoningEffort : ''].filter(Boolean).join(' · ');
       items.push({
-        label: m.name || m.id,
+        label,
         sub,
         icon: '◈',
         checked: isCur,
@@ -6234,7 +6249,8 @@ function openModelPicker() {
       });
     }
   }
-  openSheet(items, `模型 · 当前 ${state.model || '?'}`);
+  const curLabel = typeof state.model === 'string' ? state.model : (state.model && state.model.model) || '?';
+  openSheet(items, `模型 · ${curLabel}${qSub ? ' · ' + qSub : ''}`);
 }
 
 
@@ -7186,7 +7202,7 @@ async function loadMessages(force=false, sidOverride=null) {
       if (nextMsgs.length || !state.messages.some(m => m && m.pending)) {
         state.messages = nextMsgs;
       }
-      if (r.model) state.model = { model: r.model };
+      if (r.model && !state.model) state.model = String(r.model);
       if (r.cwd) state.sessionCwd = r.cwd;
       const cu = r.contextUsage;
       state.ctxInfo = (cu && cu.size) ? { used: cu.used || 0, window: cu.size } : null;
@@ -7981,25 +7997,30 @@ function renderNewSession(wrap) {
     })), `思考强度 · ${m.label}`);
   };
   const modelChip = el('button', { class:'chip2' + (!isNative ? ' on' : ''), title:'选择对话模型', onclick: () => {
-    const items = [
-      { label:'DSH 原生', sub:`桌面宿主会话 · ${formatQuotaSub('dsh')}`, icon:'⌘', checked: isNative,
+    const openDeepSeekModels = () => openSheet([
+      { label:'DSH 原生', sub:'桌面宿主会话 · 默认配置', icon:'⌘', checked: isNative,
         run: () => { state.newModelChoice = { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' }; render(); } },
-      ...ACP_PRESET_MODELS.map(m => ({
-        label: m.label,
-        sub: `${m.agentId === 'agy' ? 'Antigravity' : 'DeepSeek'} · ${formatQuotaSub(m.agentId)}`,
-        icon: m.agentId === 'agy' ? '◈' : '⌘',
-        checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id,
-        run: () => {
-          if (!m.hasLevels) {
-            state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: '', label: m.label };
-            render();
-            return;
-          }
-          pickNewLevel(m);
-        },
-      })),
-    ];
-    openSheet(items, '选择模型（先选工作区 → 再选模型）');
+      { label:'DSH (ACP)', sub:'跨模型协作会话 · 可切换 API Key / 账号模型', icon:'⌘', checked: curChoice.agentId === 'dsh',
+        run: () => { state.newModelChoice = { agentId: 'dsh', modelId: '', effort: '', label: 'DSH (ACP)' }; render(); } },
+    ], `DeepSeek 模型 · ${formatQuotaSub('dsh')}`);
+    const openAgyModels = () => openSheet(ACP_PRESET_MODELS.filter(m => m.agentId === 'agy').map(m => ({
+      label: m.label,
+      sub: m.hasLevels ? '可选思考强度' : '自动调度',
+      icon: '◈',
+      checked: curChoice.agentId === 'agy' && curChoice.modelId === m.id,
+      run: () => {
+        if (!m.hasLevels) {
+          state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: '', label: m.label };
+          render();
+          return;
+        }
+        pickNewLevel(m);
+      },
+    })), `Antigravity 模型 · ${formatQuotaSub('agy')}`);
+    openSheet([
+      { label:'DeepSeek (DSH)', sub: formatQuotaSub('dsh'), icon:'⌘', checked: isNative || curChoice.agentId === 'dsh', run: openDeepSeekModels },
+      { label:'Gemini / Antigravity', sub: formatQuotaSub('agy'), icon:'◈', checked: curChoice.agentId === 'agy', run: openAgyModels },
+    ], '选择厂商');
   }}, el('span', { class:'ci', html: sheetIconSVG(curChoice.agentId === 'agy' ? 'spark' : 'term') }),
     el('b', { text: curChoice.label || 'DSH 原生' }));
 

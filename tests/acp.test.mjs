@@ -2,13 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { acpEventsToMessages, acpModelSupportsLevel, formatQuotaSub, normPath } from '../src/features/acp.js';
 
-test('formatQuotaSub renders DeepSeek balance and CLIProxyAPI pool status', () => {
-  const q = {
+test('formatQuotaSub renders DeepSeek balance and CLIProxyAPI account quotas', () => {
+  const q1 = {
     deepseek: { ok: true, currency: 'CNY', totalBalance: '325.52' },
-    geminiPool: { running: true, accountCount: 2, activeCount: 2 },
+    geminiPool: { running: true, accountCount: 1, activeCount: 1, accounts: [{ email: 'a@g.com', geminiPct: 10, claudePct: 100 }] },
   };
-  assert.equal(formatQuotaSub('dsh', q), '余额：¥325.52');
-  assert.equal(formatQuotaSub('agy', q), '账号池：2/2 在线');
+  const q2 = {
+    geminiPool: {
+      running: true,
+      accountCount: 2,
+      activeCount: 2,
+      accounts: [
+        { email: 'a@g.com', geminiPct: 10, claudePct: 100 },
+        { email: 'b@g.com', geminiPct: 100, claudePct: 80 },
+      ],
+    },
+  };
+  const qFallback = { geminiPool: { running: true, accountCount: 2, activeCount: 2 } };
+  assert.equal(formatQuotaSub('dsh', q1), '余额：¥325.52');
+  assert.equal(formatQuotaSub('agy', q1), '1 账号 · Gemini 10% · Claude 100%');
+  assert.equal(formatQuotaSub('agy', q2), '2 账号 · Gemini 10%/100% · Claude 100%/80%');
+  assert.equal(formatQuotaSub('agy', qFallback), '账号池：2/2 在线');
   assert.equal(formatQuotaSub('dsh', null), '余额：—');
   assert.equal(formatQuotaSub('agy', null), '额度：—');
 });

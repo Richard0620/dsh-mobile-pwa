@@ -60,6 +60,16 @@ function formatQuotaSub(kind, q = state.quota) {
   }
   const gp = q && q.geminiPool;
   if (gp && gp.running) {
+    if (Array.isArray(gp.accounts) && gp.accounts.length) {
+      const gPcts = gp.accounts.map(a => a.geminiPct).filter(v => v != null);
+      const cPcts = gp.accounts.map(a => a.claudePct).filter(v => v != null);
+      const parts = [
+        `${gp.activeCount || gp.accounts.length} 账号`,
+        gPcts.length ? `Gemini ${gPcts.map(v => `${v}%`).join('/')}` : '',
+        cPcts.length ? `Claude ${cPcts.map(v => `${v}%`).join('/')}` : '',
+      ].filter(Boolean);
+      if (parts.length > 1) return parts.join(' · ');
+    }
     return gp.accountCount > 0
       ? `账号池：${gp.activeCount}/${gp.accountCount} 在线`
       : '账号池：已启动（未登录账号）';

@@ -143,7 +143,7 @@ async function loadMessages(force=false, sidOverride=null) {
       if (nextMsgs.length || !state.messages.some(m => m && m.pending)) {
         state.messages = nextMsgs;
       }
-      if (r.model) state.model = { model: r.model };
+      if (r.model && !state.model) state.model = String(r.model);
       if (r.cwd) state.sessionCwd = r.cwd;
       const cu = r.contextUsage;
       state.ctxInfo = (cu && cu.size) ? { used: cu.used || 0, window: cu.size } : null;
