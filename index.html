@@ -4687,6 +4687,41 @@ if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() 
   }
 })();
 
+async function loadQuota(force = false) {
+  if (!acpToken()) return null;
+  if (!force && state.quota && Date.now() - (state.quotaAt || 0) < 60000) return state.quota;
+  try {
+    const res = await fetch('/acp-quota', {
+      headers: { authorization: `Bearer ${acpToken()}` },
+    });
+    if (!res.ok) return state.quota || null;
+    const data = await res.json();
+    state.quota = data;
+    state.quotaAt = Date.now();
+    return data;
+  } catch {
+    return state.quota || null;
+  }
+}
+
+function formatQuotaSub(kind, q = state.quota) {
+  if (kind === 'dsh') {
+    const ds = q && q.deepseek;
+    if (ds && ds.ok && ds.totalBalance != null) {
+      const sym = ds.currency === 'USD' ? '$' : '¥';
+      return `余额：${sym}${ds.totalBalance}`;
+    }
+    return '余额：—';
+  }
+  const gp = q && q.geminiPool;
+  if (gp && gp.running) {
+    return gp.accountCount > 0
+      ? `账号池：${gp.activeCount}/${gp.accountCount} 在线`
+      : '账号池：已启动（未登录账号）';
+  }
+  return '额度：—';
+}
+
 function acpModelSupportsLevel(modelId) {
   const id = String(modelId || '').trim().toLowerCase();
   if (!id) return false;
@@ -5055,7 +5090,7 @@ async function loadAcpSubagentMessages(childSid) {
   const evRes = await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/events?thinking=0&limit=150`);
   return acpEventsToMessages((evRes && evRes.events) || []);
 }
-return { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, ACP_TOKEN_KEY, acpApi, acpCancel, acpEventsToMessages, acpModelSupportsLevel, acpOpenStream, acpRespondPermission, acpSend, acpSetMode, acpSetModel, acpTaskIdOf, acpTaskMeta, acpToken, acpUploadAttachment, createAcpTask, isAcpSession, loadAcpSessionData, loadAcpSubagentMessages, loadAcpSubagentsFor, loadAcpTasks, normPath, setAcpToken };
+return { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, ACP_TOKEN_KEY, acpApi, acpCancel, acpEventsToMessages, acpModelSupportsLevel, acpOpenStream, acpRespondPermission, acpSend, acpSetMode, acpSetModel, acpTaskIdOf, acpTaskMeta, acpToken, acpUploadAttachment, createAcpTask, formatQuotaSub, isAcpSession, loadAcpSessionData, loadAcpSubagentMessages, loadAcpSubagentsFor, loadAcpTasks, loadQuota, normPath, setAcpToken };
 })();
 
 // === src/features/steps.js ===
@@ -5672,7 +5707,7 @@ const { setNetMode } = __m7;
 const { openSheet } = __m13;
 const { openInfoBox } = __m11;
 const { openFileDrawer, samePath } = __m15;
-const { acpSetModel, acpTaskMeta, isAcpSession } = __m23;
+const { acpSetModel, acpTaskMeta, formatQuotaSub, isAcpSession, loadQuota } = __m23;
 
 function workspaceOf(sessionId) {
   for (const w of state.workspaces) {
@@ -6136,6 +6171,7 @@ async function reloadApp() {
 
 async function loadModel() {
   try {
+    if (isAcpSession(state.sessionId)) loadQuota().catch(() => {});
     const r = isAcpSession(state.sessionId)
       ? await acpTaskMeta(state.sessionId)
       : await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
@@ -6185,7 +6221,9 @@ function openModelPicker() {
     for (const m of (g.models || [])) {
       const isCur = !!(cur && cur.provider === g.id && cur.model === m.id);
       // 同一模型在两个来源下会重复出现：副标题写清来源，当前项打勾，避免「四个一样的选项」
-      const sub = [g.name || g.id, isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
+      const isAcp = isAcpSession(state.sessionId);
+      const qSub = isAcp ? formatQuotaSub(String(state.sessionId).includes('dsh') ? 'dsh' : (g.id === 'acp' && String(m.id).startsWith('deepseek') ? 'dsh' : 'agy')) : '';
+      const sub = [qSub || g.name || g.id, isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
         .filter(Boolean).join(' · ');
       items.push({
         label: m.name || m.id,
@@ -7881,10 +7919,13 @@ const { api } = __m6;
 const { openSheet, sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
 const { createWorkspaceAt, openWorkspacePicker } = __m27;
-const { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, createAcpTask } = __m23;
+const { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, createAcpTask, formatQuotaSub, loadQuota } = __m23;
 const { openSession, refreshAll } = __m31;
 
 function renderNewSession(wrap) {
+  if (acpToken() && Date.now() - (state.quotaAt || 0) > 60000) {
+    loadQuota().catch(() => {});
+  }
   const back = el('button', { class:'ico', html:sheetIconSVG('chevronLeft'), title:'返回', 'aria-label':'返回',
     onclick: () => { state.view = 'list'; render(); } });
   wrap.append(heroBackHeader('新会话', '写完直接发第一条', back));
@@ -7941,11 +7982,11 @@ function renderNewSession(wrap) {
   };
   const modelChip = el('button', { class:'chip2' + (!isNative ? ' on' : ''), title:'选择对话模型', onclick: () => {
     const items = [
-      { label:'DSH 原生', sub:'桌面宿主会话 · 额度：—', icon:'⌘', checked: isNative,
+      { label:'DSH 原生', sub:`桌面宿主会话 · ${formatQuotaSub('dsh')}`, icon:'⌘', checked: isNative,
         run: () => { state.newModelChoice = { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' }; render(); } },
       ...ACP_PRESET_MODELS.map(m => ({
         label: m.label,
-        sub: m.sub,
+        sub: `${m.agentId === 'agy' ? 'Antigravity' : 'DeepSeek'} · ${formatQuotaSub(m.agentId)}`,
         icon: m.agentId === 'agy' ? '◈' : '⌘',
         checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id,
         run: () => {

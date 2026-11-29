@@ -32,6 +32,41 @@ if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() 
   }
 })();
 
+async function loadQuota(force = false) {
+  if (!acpToken()) return null;
+  if (!force && state.quota && Date.now() - (state.quotaAt || 0) < 60000) return state.quota;
+  try {
+    const res = await fetch('/acp-quota', {
+      headers: { authorization: `Bearer ${acpToken()}` },
+    });
+    if (!res.ok) return state.quota || null;
+    const data = await res.json();
+    state.quota = data;
+    state.quotaAt = Date.now();
+    return data;
+  } catch {
+    return state.quota || null;
+  }
+}
+
+function formatQuotaSub(kind, q = state.quota) {
+  if (kind === 'dsh') {
+    const ds = q && q.deepseek;
+    if (ds && ds.ok && ds.totalBalance != null) {
+      const sym = ds.currency === 'USD' ? '$' : '¥';
+      return `余额：${sym}${ds.totalBalance}`;
+    }
+    return '余额：—';
+  }
+  const gp = q && q.geminiPool;
+  if (gp && gp.running) {
+    return gp.accountCount > 0
+      ? `账号池：${gp.activeCount}/${gp.accountCount} 在线`
+      : '账号池：已启动（未登录账号）';
+  }
+  return '额度：—';
+}
+
 function acpModelSupportsLevel(modelId) {
   const id = String(modelId || '').trim().toLowerCase();
   if (!id) return false;
@@ -419,11 +454,13 @@ export {
   acpToken,
   acpUploadAttachment,
   createAcpTask,
+  formatQuotaSub,
   isAcpSession,
   loadAcpSessionData,
   loadAcpSubagentMessages,
   loadAcpSubagentsFor,
   loadAcpTasks,
+  loadQuota,
   normPath,
   setAcpToken,
 };

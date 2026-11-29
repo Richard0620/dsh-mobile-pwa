@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acpEventsToMessages, acpModelSupportsLevel, normPath } from '../src/features/acp.js';
+import { acpEventsToMessages, acpModelSupportsLevel, formatQuotaSub, normPath } from '../src/features/acp.js';
+
+test('formatQuotaSub renders DeepSeek balance and CLIProxyAPI pool status', () => {
+  const q = {
+    deepseek: { ok: true, currency: 'CNY', totalBalance: '325.52' },
+    geminiPool: { running: true, accountCount: 2, activeCount: 2 },
+  };
+  assert.equal(formatQuotaSub('dsh', q), '余额：¥325.52');
+  assert.equal(formatQuotaSub('agy', q), '账号池：2/2 在线');
+  assert.equal(formatQuotaSub('dsh', null), '余额：—');
+  assert.equal(formatQuotaSub('agy', null), '额度：—');
+});
 
 test('acpModelSupportsLevel rejects orchestrator and gpt-oss models', () => {
   assert.equal(acpModelSupportsLevel('gemini-pro-orchestrator-neon'), false);

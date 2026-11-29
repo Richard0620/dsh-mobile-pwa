@@ -6,10 +6,13 @@ import { api } from '../core/api.js';
 import { openSheet, sheetIconSVG } from '../components/sheet.js';
 import { heroBackHeader } from '../components/chrome.js';
 import { createWorkspaceAt, openWorkspacePicker } from '../features/session-actions.js';
-import { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, createAcpTask } from '../features/acp.js';
+import { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, createAcpTask, formatQuotaSub, loadQuota } from '../features/acp.js';
 import { openSession, refreshAll } from '../features/sync.js';
 
 function renderNewSession(wrap) {
+  if (acpToken() && Date.now() - (state.quotaAt || 0) > 60000) {
+    loadQuota().catch(() => {});
+  }
   const back = el('button', { class:'ico', html:sheetIconSVG('chevronLeft'), title:'返回', 'aria-label':'返回',
     onclick: () => { state.view = 'list'; render(); } });
   wrap.append(heroBackHeader('新会话', '写完直接发第一条', back));
@@ -66,11 +69,11 @@ function renderNewSession(wrap) {
   };
   const modelChip = el('button', { class:'chip2' + (!isNative ? ' on' : ''), title:'选择对话模型', onclick: () => {
     const items = [
-      { label:'DSH 原生', sub:'桌面宿主会话 · 额度：—', icon:'⌘', checked: isNative,
+      { label:'DSH 原生', sub:`桌面宿主会话 · ${formatQuotaSub('dsh')}`, icon:'⌘', checked: isNative,
         run: () => { state.newModelChoice = { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' }; render(); } },
       ...ACP_PRESET_MODELS.map(m => ({
         label: m.label,
-        sub: m.sub,
+        sub: `${m.agentId === 'agy' ? 'Antigravity' : 'DeepSeek'} · ${formatQuotaSub(m.agentId)}`,
         icon: m.agentId === 'agy' ? '◈' : '⌘',
         checked: curChoice.agentId === m.agentId && curChoice.modelId === m.id,
         run: () => {

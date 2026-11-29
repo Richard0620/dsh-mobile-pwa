@@ -11,7 +11,7 @@ import { setNetMode } from '../core/net.js';
 import { openSheet } from '../components/sheet.js';
 import { openInfoBox } from '../components/chrome.js';
 import { openFileDrawer, samePath } from '../components/file-drawer.js';
-import { acpSetModel, acpTaskMeta, isAcpSession } from './acp.js';
+import { acpSetModel, acpTaskMeta, formatQuotaSub, isAcpSession, loadQuota } from './acp.js';
 
 function workspaceOf(sessionId) {
   for (const w of state.workspaces) {
@@ -475,6 +475,7 @@ async function reloadApp() {
 
 async function loadModel() {
   try {
+    if (isAcpSession(state.sessionId)) loadQuota().catch(() => {});
     const r = isAcpSession(state.sessionId)
       ? await acpTaskMeta(state.sessionId)
       : await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
@@ -524,7 +525,9 @@ function openModelPicker() {
     for (const m of (g.models || [])) {
       const isCur = !!(cur && cur.provider === g.id && cur.model === m.id);
       // 同一模型在两个来源下会重复出现：副标题写清来源，当前项打勾，避免「四个一样的选项」
-      const sub = [g.name || g.id, isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
+      const isAcp = isAcpSession(state.sessionId);
+      const qSub = isAcp ? formatQuotaSub(String(state.sessionId).includes('dsh') ? 'dsh' : (g.id === 'acp' && String(m.id).startsWith('deepseek') ? 'dsh' : 'agy')) : '';
+      const sub = [qSub || g.name || g.id, isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
         .filter(Boolean).join(' · ');
       items.push({
         label: m.name || m.id,
