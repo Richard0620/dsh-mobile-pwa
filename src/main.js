@@ -27,10 +27,13 @@ import { renderSettings, renderSubPage } from './views/settings.js';
 import { renderSubagentView } from './views/subagent-view.js';
 import { renderSchedule, renderScheduleDetail, renderScheduleNew } from './views/schedule.js';
 import { openGit, renderGit } from './views/git.js';
+import { consumePreviewResume, disposePreview, openPortPreview, renderPreview } from './features/preview.js';
 
 function render() {
   // 离开会话就收掉朗读/录音，别在列表页还有声音
   if (state.view !== 'session') { stopSpeak(); cancelVoiceInput(); }
+  // 离开预览（切视图 / 被别处跳走）时把 iframe、监听器和 resume 标记一起拆掉
+  if (state.view !== 'preview') disposePreview();
   root.replaceChildren();
   if (!state.token) return renderPair();
   try {
@@ -45,6 +48,7 @@ function render() {
     else if (state.view === 'scheduleNew') renderScheduleNew(wrap);
     else if (state.view === 'scheduleDetail') renderScheduleDetail(wrap);
     else if (state.view === 'git') renderGit(wrap);
+    else if (state.view === 'preview') renderPreview(wrap);   // 预览不挂 tabbar（全屏）
     else renderSession(wrap);
     if (state.view === 'list' || state.view === 'files' || state.view === 'settings') wrap.append(tabBar(state.view));
     root.append(wrap);
@@ -185,6 +189,9 @@ if ('serviceWorker' in navigator) {
 
 
 (async () => {
+  // ?preview=<port> 是 F13 准备阶段「自动 reload 一次」带回来的恢复标记。
+  // 先消费掉：读端口 + 清参数，之后由 openPortPreview 直接重进准备流程。
+  const resumePreview = consumePreviewResume();
   // 本地开发：只有在没有凭据、且确实在本机时才尝试 dev-token.json
   // （放线上会白等一个 404 往返，首屏被拖慢）
   const isLocalDev = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
@@ -228,8 +235,11 @@ if ('serviceWorker' in navigator) {
     if (state.mode === 'auto') applyNetMode({ silent: true }).catch(() => {});
     pushHeartbeat();
     pushHeartbeatLoop();   // 前台每 20 秒续一次，避免"开着 App 却被判成离开了"
+    // F13 端口预览：自动 reload 回来（或带 ?preview= 冷启动）直接进准备流程。
+    // preview 优先于 ?session=：reload 标记只带 preview，且下面 session 分支会跳过。
+    if (resumePreview && !state.view.startsWith('preview')) openPortPreview(resumePreview);
     // 从通知点进来会带 ?session=<id>（浏览器场景），等列表加载完再跳
-    const wantSid = new URLSearchParams(location.search).get('session');
+    const wantSid = resumePreview ? '' : new URLSearchParams(location.search).get('session');
     if (wantSid) {
       setTimeout(() => {
         const s = state.sessions.find(x => x.sessionId === wantSid);

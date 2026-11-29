@@ -86,6 +86,8 @@ const state = {
   stopSummary: null,           // { turn, data, expanded, durationMs }
   // F5 定时任务：目录、新建草稿、详情（含历史）
   schedule: null,
+  // F13 端口预览：{view, port, ticket, ports, scanning, enumError, error, …}
+  preview: null,
   scheduleDraft: null,
   scheduleDetail: null,
   scheduleHighlight: '',

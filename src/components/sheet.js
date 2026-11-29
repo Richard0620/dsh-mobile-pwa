@@ -9,6 +9,7 @@ const SHEET_ICONS = {
   '☐': 'box', '↩': 'back', '×': 'close', '✎': 'edit', '🗄': 'archive', '🗑': 'trash',
   '🧹': 'broom', '📣': 'megaphone', '⑂': 'git', '⇄': 'swap', '⧉': 'copy', '◐': 'contrast',
   '◑': 'contrast', '›': 'chevronRight', '‹': 'chevronLeft', '＋': 'plus', '·': 'dot',
+  '🔑': 'key',
 };
 
 const SHEET_CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7"/></svg>';
@@ -64,6 +65,7 @@ function sheetIconSVG(name) {
     mic: '<rect x="9" y="3.2" width="6" height="9.6" rx="3"/><path d="M5.5 11.2a6.5 6.5 0 0 0 13 0"/><path d="M12 17.7v2.6"/>',
     speaker: '<path d="M4.5 9.4h3L12 6v12l-4.5-3.4h-3z"/><path d="M15.4 9.3a3.7 3.7 0 0 1 0 5.4"/><path d="M18 6.9a7.2 7.2 0 0 1 0 10.2"/>',
     square: '<rect x="8" y="8" width="8" height="8" rx="1.6"/>',
+    key: '<circle cx="15.5" cy="8.5" r="3.4"/><path d="M13.1 10.9L5.5 18.5V20h2v-2h2v-2h2l1.9-1.9"/>',
   };
   const d = P[name];
   return d ? '<svg viewBox="0 0 24 24">' + d + '</svg>' : '';
