@@ -12,11 +12,17 @@ import { openFileDrawer } from '../components/file-drawer.js';
 import { openPushDiag, openPushSettings } from '../features/push.js';
 import { buildSearchResults, hlText } from '../features/search.js';
 import { loadTermAgents, renderTerminalTab, termAgents, termToken } from '../features/terminal.js';
+import { acpToken, loadAcpTasks, normPath, setAcpToken } from '../features/acp.js';
+import { toast } from '../core/toast.js';
 import { loadArchived, newWorkspace, openAbout, openConnInfo, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } from '../features/session-actions.js';
 import { openSession, refreshAll } from '../features/sync.js';
 
 function renderList(wrap, opts = {}) {
   if (Date.now() - termAgents.at > 15000) loadTermAgents();
+  if (acpToken() && Date.now() - (state.acpAt || 0) > 15000) {
+    state.acpAt = Date.now();
+    loadAcpTasks().then(() => { if (state.view === 'list' && state.tab === 'all') render(); });
+  }
   const menu = el('button', { class:'ico', text:'☰', 'data-bell':'', onclick: () => openSheet([
     { label:'刷新', icon:'⟳', run: () => refreshAll(true) },
     { label:'新建工作区…', icon:'📁', run: newWorkspace },
@@ -24,6 +30,14 @@ function renderList(wrap, opts = {}) {
     { label:'连接信息', icon:'⏱', run: openConnInfo },
     { label:'统计', icon:'📊', run: openStats },
     { label:'终端', icon:'⌘', run: () => { location.href = '/agents/'; } },
+    { label:'多模型 Token', icon:'🔑', run: () => {
+      const next = prompt('输入 WebAgent Token（wat_...），留空清除', acpToken());
+      if (next === null) return;
+      setAcpToken(next);
+      state.acpError = '';
+      if (next.trim()) loadAcpTasks().then(render);
+      else { state.acpSessions = []; render(); }
+    } },
     { label:'关于', icon:'ⓘ', run: openAbout },
     { label:'通知提醒', icon:'🔔', run: openPushSettings },
     { label:'推送诊断', icon:'🩺', run: openPushDiag },
@@ -47,6 +61,9 @@ function renderList(wrap, opts = {}) {
   // 老宿主返回全量，loadArchived() 会按「是否出现默认列表里的会话」判断并做差集兜底。
   const tabs = el('div', { class:'tabs' },
     el('b', { class: state.tab === 'all' ? 'on' : '', text:'全部会话', onclick: () => { state.tab = 'all'; if (state.searchQ) state.searchItems = buildSearchResults(state.searchQ.trim().toLowerCase()); render(); } }),
+    el('b', { class: state.tab === 'acp' ? 'on' : '', text:'多模型', onclick: () => {
+      state.tab = 'acp'; state.searchItems = null; render(); loadAcpTasks().then(() => { if (state.view === 'list' && state.tab === 'acp') render(); });
+    } }),
     el('b', { class: state.tab === 'archived' ? 'on' : '', text:'已归档', onclick: () => {
       state.tab = 'archived'; state.archived = null; state.searchItems = null; render(); loadArchived();
     } }),
@@ -76,6 +93,49 @@ function renderList(wrap, opts = {}) {
 
   if (state.tab === 'terminal') {
     renderTerminalTab(main);
+    wrap.append(main);
+    return;
+  }
+
+  if (state.tab === 'acp') {
+    const tok = acpToken();
+    if (!tok || state.acpError) {
+      const inp = el('input', { type:'password', placeholder:'粘贴 WebAgent Token（wat_...）', value: tok,
+        style:'width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);margin:8px 0;font-size:14px' });
+      const saveBtn = el('button', { class:'btn primary', text:'连接多模型后端', onclick: async () => {
+        const v = (inp.value || '').trim();
+        if (!v) { toast('请先粘贴 Token'); return; }
+        setAcpToken(v);
+        state.acpError = '';
+        await loadAcpTasks();
+        render();
+      }});
+      main.append(el('div', { class:'card', style:'margin-top:8px' },
+        el('div', { class:'ct', text:'连接 Gemini / DSH (ACP)' }),
+        el('div', { class:'cmeta', text: state.acpError || '首次使用请粘贴 WebAgent 登录 Token，之后自动保存在本机。' }),
+        inp,
+        el('div', { class:'acts' }, saveBtn)));
+      wrap.append(main);
+      return;
+    }
+    const q = (state.searchQ || '').trim().toLowerCase();
+    const items = (state.acpSessions || []).filter(s => !q || (s.title || '').toLowerCase().includes(q) || (s.acpBadge || '').toLowerCase().includes(q));
+    if (!items.length) {
+      main.append(el('div', { class:'empty', text:'还没有多模型会话，点右上角 ＋ 新建或下拉刷新' }));
+    } else {
+      for (const s of items) {
+        const dotCls = s.running ? 'dot run' : 'dot';
+        main.append(el('div', { class:'row', onclick: () => openSession(s) },
+          el('span', { class: dotCls }),
+          el('div', { class:'body' },
+            el('div', { class:'t' },
+              el('span', { class:'wsmark', style:'margin-right:6px', text: s.acpBadge || 'ACP' }),
+              el('span', { class:'title', text: s.title || '(无标题)' }),
+              el('span', { class:'time', text: fmtTime(s.updatedAt) })),
+            s.lastMessage && s.lastMessage.text ? el('div', { class:'p', text: s.lastMessage.text }) : null)));
+      }
+    }
+    if (!opts.noPull) installPullToRefresh(main);
     wrap.append(main);
     return;
   }
@@ -143,6 +203,7 @@ function renderList(wrap, opts = {}) {
         el('div', { class:'t' },
           s.pinned && !opts.hidePin ? el('span', { class:'pinmark', text:'📌' }) : null,
           el('div', { class:'tmain' },
+            s.acpBadge ? el('span', { class:'wsmark', style:'margin-right:6px', text: s.acpBadge }) : null,
             el('span', { class:'title', text: s.title || '(无标题)' }),
             opts.showWs ? el('span', { class:'wsmark', text: (workspaceOf(s.sessionId) || {}).title || '' }) : null),
           el('span', { class:'time', text: fmtTime(s.updatedAt) })),
@@ -208,8 +269,9 @@ function renderList(wrap, opts = {}) {
   for (const w of state.workspaces) {
     groups.set(`w:${w.workspaceId}`, { key: `w:${w.workspaceId}`, name: w.title || w.path, path: w.path, git: w.git, items: [] });
   }
-  for (const s of state.sessions) {
-    const w = workspaceOf(s.sessionId);
+  const allSessions = [...state.sessions, ...(acpToken() ? (state.acpSessions || []) : [])];
+  for (const s of allSessions) {
+    const w = workspaceOf(s.sessionId) || (s.cwd ? state.workspaces.find(x => normPath(x.path) === normPath(s.cwd)) : null);
     const key = w ? `w:${w.workspaceId}` : `c:${s.cwd || '(未登记)'}`;
     if (!groups.has(key)) {
       const name = w ? (w.title || w.path) : (s.cwd ? s.cwd.split(/[\\/]/).pop() : '(未登记目录)');

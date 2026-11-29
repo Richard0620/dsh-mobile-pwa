@@ -3,6 +3,7 @@ import { state, ui } from '../core/state.js';
 import { el } from '../core/dom.js';
 import { toast } from '../core/toast.js';
 import { api } from '../core/api.js';
+import { acpCancel, isAcpSession } from './acp.js';
 import { speechAutoOn, stopSpeak } from './voice.js';
 
 function markBusy(on) {
@@ -19,7 +20,8 @@ function fmtElapsed(ms) {
 
 function busyText() {
   if (!state.busy) return '';
-  return state.busySince ? `深度求索中… ${fmtElapsed(Date.now() - state.busySince)}` : '深度求索中…';
+  const verb = isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…';
+  return state.busySince ? `${verb} ${fmtElapsed(Date.now() - state.busySince)}` : verb;
 }
 
 let busyTicker = null;
@@ -217,10 +219,14 @@ async function stopRun() {
   const turn = state.turn;
   const startedAt = state.turnStartedAt || state.busySince || 0;
   try {
-    await api('/api/mobile/v1/session/stop', { method:'POST', body: { sessionId: sid } });
+    if (isAcpSession(sid)) {
+      await acpCancel(sid);
+    } else {
+      await api('/api/mobile/v1/session/stop', { method:'POST', body: { sessionId: sid } });
+    }
     markBusy(false); paintProg(true); paintSession();
     // F4：停止成功后再拉这一轮的交代；失败 / 拿不到 turn 都不画卡
-    if (sid === state.sessionId) loadStopSummary(turn, startedAt);
+    if (sid === state.sessionId && !isAcpSession(sid)) loadStopSummary(turn, startedAt);
   } catch (e) { toast('取消失败：' + (e.message || e)); }
 }
 
@@ -277,7 +283,7 @@ function paintProg(force = false) {
     strip.append(el('div', { class:'row' }, el('span', { class:'cur', text:'实时连接断开，重连中…' })));
   } else if (mode === 'run') {
     const label = total ? `第 ${idx || 1}/${total} 步` : `已跑 ${state.steps.length} 步`;
-    const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : '深度求索中…');
+    const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : (isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…'));
     const live = el('span', { class:'ltext', 'aria-live':'polite' },
       el('b', { text: label }),
       summary ? el('span', { class:'cur', text: summary }) : null);

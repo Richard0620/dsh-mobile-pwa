@@ -4,6 +4,7 @@ import { el } from '../core/dom.js';
 import { toast } from '../core/toast.js';
 import { mdToHtml } from '../core/markdown.js';
 import { api } from '../core/api.js';
+import { acpCancel, isAcpSession, loadAcpSubagentMessages, loadAcpSubagentsFor } from './acp.js';
 import { fmtElapsed } from './steps.js';
 
 const SUB_META = {
@@ -116,11 +117,18 @@ async function loadSubagents(sid, { force = false } = {}) {
   if (state.subagentsLoading) return;
   state.subagentsLoading = true;
   try {
-    const r = await api(`/api/mobile/v1/subagents?sessionId=${encodeURIComponent(sid)}`);
+    let list;
+    let parentAvailable = true;
+    if (isAcpSession(sid)) {
+      list = await loadAcpSubagentsFor(sid);
+    } else {
+      const r = await api(`/api/mobile/v1/subagents?sessionId=${encodeURIComponent(sid)}`);
+      if (state.sessionId !== sid) return;
+      list = (Array.isArray(r && r.entries) ? r.entries : [])
+        .map(entry => normalizeSubagent(entry, sid)).filter(Boolean);
+      parentAvailable = !(r && r.parentAvailable === false);
+    }
     if (state.sessionId !== sid) return;
-    const list = (Array.isArray(r && r.entries) ? r.entries : [])
-      .map(entry => normalizeSubagent(entry, sid)).filter(Boolean);
-    const parentAvailable = !(r && r.parentAvailable === false);
     const sigOf = (items, parent) => JSON.stringify([parent, items.map(e => [e.sessionId, e.status, e.title, e.mode])]);
     const before = sigOf(state.subagents, state.subagentsParentAvailable);
     state.subagents = list;
@@ -259,11 +267,15 @@ async function interruptSubagent(entry) {
   const ok = confirm(`打断「${entry.title}」？\n这一轮会停下，已完成的步骤不会回滚。`);
   if (!ok) return;
   try {
-    await api('/api/mobile/v1/subagents/interrupt', { method:'POST', body: {
-      sessionId: entry.sessionId,
-      childSessionId: entry.sessionId,
-      parentSessionId: entry.parentSessionId || state.sessionId,
-    }});
+    if (isAcpSession(entry.sessionId)) {
+      await acpCancel(entry.sessionId);
+    } else {
+      await api('/api/mobile/v1/subagents/interrupt', { method:'POST', body: {
+        sessionId: entry.sessionId,
+        childSessionId: entry.sessionId,
+        parentSessionId: entry.parentSessionId || state.sessionId,
+      }});
+    }
     toast('已打断');
     await loadSubagents(state.sessionId, { force:true });
     if (state.subagent && state.subagent.sessionId === entry.sessionId) {
@@ -344,10 +356,15 @@ async function loadSubagentMessages({ silent = false } = {}) {
     if (entry.mode !== 'one-shot' && entry.mode !== 'continuable') {
       throw new Error('这个子代理没有可读的消息模式（mode）');
     }
-    const r = await api(`/api/mobile/v1/session/messages?sessionId=${encodeURIComponent(entry.sessionId)}`
-      + `&parentSessionId=${encodeURIComponent(parent)}&mode=${encodeURIComponent(entry.mode)}`);
+    let items;
+    if (isAcpSession(entry.sessionId)) {
+      items = await loadAcpSubagentMessages(entry.sessionId);
+    } else {
+      const r = await api(`/api/mobile/v1/session/messages?sessionId=${encodeURIComponent(entry.sessionId)}`
+        + `&parentSessionId=${encodeURIComponent(parent)}&mode=${encodeURIComponent(entry.mode)}`);
+      items = Array.isArray(r && r.items) ? r.items : [];
+    }
     if (!state.subagent || state.subagent.sessionId !== entry.sessionId) return;
-    const items = Array.isArray(r && r.items) ? r.items : [];
     const sig = items.map(m => String((m && m.id) || '')).join('|') + ':' + items.length;
     const changed = sig !== state.subagentMsgSig;
     state.subagentError = '';

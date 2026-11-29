@@ -943,7 +943,7 @@
     padding:12px 14px calc(14px + var(--safe-b))}
   .newta{width:100%;min-height:132px;max-height:46vh;resize:none;box-sizing:border-box;
     border:1px solid var(--line);border-radius:18px;background:var(--card);color:var(--fg);
-    padding:14px 15px;font-family:inherit;font-size:15.5px;line-height:1.55;outline:none;
+    padding:14px 15px;font-family:inherit;font-size:16px;line-height:1.55;outline:none;
     caret-color:var(--accent)}
   .newta::placeholder{color:var(--dim)}
   .newta:focus{border-color:color-mix(in srgb,var(--accent) 38%,var(--line))}
@@ -1061,6 +1061,21 @@
     font-family:inherit;cursor:pointer;-webkit-appearance:none;appearance:none}
   .sheet .ver{text-align:center;font-size:11px;color:var(--dim);opacity:.7;padding:6px 0 0;
     font-family:ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.04em}
+  .qcard{background:var(--bubble);border:1px solid var(--line);border-radius:14px;padding:10px 12px;
+    margin:2px 0 8px;display:flex;flex-direction:column;gap:8px;font-size:12px}
+  .qhead{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;font-size:12.5px}
+  .qref{border:1px solid var(--line);background:var(--card);color:var(--dim);border-radius:8px;
+    padding:2px 8px;font-size:11px;cursor:pointer;line-height:1.5}
+  .qsec{font-size:10.5px;letter-spacing:.06em;color:var(--dim);font-weight:600;text-transform:uppercase;margin-top:2px}
+  .qrow{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12px}
+  .qpct{font-weight:600}
+  .qrst{font-size:11px;color:var(--dim)}
+  .qbar{height:5px;border-radius:99px;background:var(--line);overflow:hidden;margin-top:3px}
+  .qfill{height:100%;border-radius:99px;transition:width .25s ease}
+  .qfill.ok{background:#16a34a}
+  .qfill.warn{background:#d97706}
+  .qfill.low{background:#dc2626}
+  .qdiv{border-top:1px dashed var(--line);margin:2px 0}
   .pair{height:var(--vvh,100dvh);min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;
     display:flex;flex-direction:column;justify-content:flex-start;gap:12px;
     padding:calc(40px + var(--safe-t)) 28px calc(32px + var(--safe-b));max-width:420px;margin:0 auto}
@@ -1109,7 +1124,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v259';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v261';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -1342,6 +1357,10 @@ const state = {
   scheduleDetail: null,
   scheduleHighlight: '',
   tab: 'all',
+  acpSessions: [],
+  acpAllTasks: [],
+  acpError: '',
+  newAgent: 'native',
   archived: null,
   archivedError: '',
   filesPath: '',
@@ -2868,7 +2887,7 @@ function sheetIconSVG(name) {
 }
 
 
-function openSheet(items, footerText) {
+function openSheet(items, footerText, headerNode) {
   const mask = el('div', { class:'mask', onclick: (e) => { if (e.target === mask) close(); } });
   const sheet = el('div', { class:'sheet', role:'dialog', 'aria-modal':'true', tabindex:'-1' });
   sheet.append(el('div', { class:'grab' }));
@@ -2878,6 +2897,7 @@ function openSheet(items, footerText) {
     sheet.append(el('div', { class:'shead', text: txt }));
     sheet.setAttribute('aria-label', txt);
   }
+  if (headerNode) sheet.append(headerNode);
   for (const it of items) {
     let label = String(it.label == null ? '' : it.label);
     let checked = !!it.checked;
@@ -4751,13 +4771,546 @@ function cancelVoiceInput() {
 return { autoReadLatest, cancelVoiceInput, primeSpeech, setSpeechAuto, setSpeechHold, speakBtnHtml, speakText, speechAutoOn, speechHoldOn, speechRecogCtor, speechSynthOK, stopSpeak, voiceState };
 })();
 
-// === src/features/steps.js ===
+// === src/features/acp.js ===
 const __m23 = (() => {
+const { state } = __m2;
+const { el } = __m3;
+
+const ACP_TOKEN_KEY = 'dsh.acp.token';
+
+const ACP_THOUGHT_LEVELS = [
+  { id: 'low', label: 'Low' },
+  { id: 'medium', label: 'Medium' },
+  { id: 'high', label: 'High' },
+  { id: 'xhigh', label: 'Extra' },
+];
+
+const ACP_PRESET_MODELS = [
+  { agentId: 'agy', id: 'gemini-pro-orchestrator-neon', hasLevels: false, label: 'Orchestrator (Neon)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-pro-orchestrator', hasLevels: false, label: 'Orchestrator (Carbon)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-pro-orchestrator-argon', hasLevels: false, label: 'Orchestrator (Argon)', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-neon', hasLevels: true, label: 'Gemini 4 Neon', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-carbon', hasLevels: true, label: 'Gemini 4 Carbon', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-argon', hasLevels: true, label: 'Gemini 4 Argon', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-4-hydrogen', hasLevels: true, label: 'Gemini 4 Hydrogen', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'gemini-3.8-flash', hasLevels: true, label: 'Gemini 3.8 Flash', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'claude-opus-5-5', hasLevels: true, label: 'Claude Opus 5.5', sub: 'Antigravity · 额度：—' },
+  { agentId: 'agy', id: 'claude-sonnet-5-5', hasLevels: true, label: 'Claude Sonnet 5.5', sub: 'Antigravity · 额度：—' },
+  { agentId: 'dsh', id: '', hasLevels: false, label: 'DSH (ACP)', sub: 'DeepSeek · 额度：—' },
+];
+
+if (typeof location !== 'undefined' && typeof localStorage !== 'undefined') (() => {
+  const h = location.hash || '';
+  const m = /[#&]acptoken=([^&]+)/.exec(h);
+  if (m) {
+    try { localStorage.setItem(ACP_TOKEN_KEY, decodeURIComponent(m[1])); } catch {}
+    try { history.replaceState(null, '', location.pathname + location.search); } catch {}
+  }
+})();
+
+async function loadQuota(force = false) {
+  if (!acpToken()) return null;
+  if (!force && state.quota && Date.now() - (state.quotaAt || 0) < 60000) return state.quota;
+  try {
+    const res = await fetch('/acp-quota', {
+      headers: { authorization: `Bearer ${acpToken()}` },
+    });
+    if (!res.ok) return state.quota || null;
+    const data = await res.json();
+    state.quota = data;
+    state.quotaAt = Date.now();
+    return data;
+  } catch {
+    return state.quota || null;
+  }
+}
+
+function fmtResetIn(iso, now = Date.now()) {
+  if (!iso) return '';
+  const ms = Date.parse(iso) - now;
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const mins = Math.floor(ms / 60000);
+  const d = Math.floor(mins / 1440);
+  const h = Math.floor((mins % 1440) / 60);
+  const m = mins % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+function formatQuotaSub(kind, q = state.quota) {
+  if (kind === 'dsh') {
+    const ds = q && q.deepseek;
+    if (ds && ds.ok && ds.totalBalance != null) {
+      const sym = ds.currency === 'USD' ? '$' : '¥';
+      return `余额：${sym}${ds.totalBalance}`;
+    }
+    return '余额：—';
+  }
+  const gp = q && q.geminiPool;
+  if (gp && gp.running) {
+    const accs = Array.isArray(gp.accounts) ? gp.accounts : [];
+    if (accs.length === 1) {
+      const g = accs[0].gemini;
+      if (g && (g.h5 || g.weekly)) {
+        const parts = [g.h5 ? `5h ${g.h5.pct}%` : '', g.weekly ? `周 ${g.weekly.pct}%` : ''].filter(Boolean);
+        if (parts.length) return `Gemini ${parts.join(' · ')}`;
+      }
+    } else if (accs.length > 1) {
+      const w = accs.map(a => a.gemini && a.gemini.weekly && `${a.gemini.weekly.pct}%`).filter(Boolean);
+      if (w.length) return `${accs.length} 账号 · Gemini 周 ${w.join('/')}`;
+    }
+    return gp.accountCount > 0
+      ? `账号池：${gp.activeCount}/${gp.accountCount} 在线`
+      : '账号池：已启动（未登录账号）';
+  }
+  return '额度：—';
+}
+
+function quotaTone(pct) {
+  return pct <= 15 ? 'low' : pct <= 55 ? 'warn' : 'ok';
+}
+
+function renderBucketRow(label, b) {
+  if (!b) return null;
+  const rst = fmtResetIn(b.resetTime);
+  return el('div', {},
+    el('div', { class: 'qrow' },
+      el('span', { text: label }),
+      el('span', { class: 'qpct', text: `${b.pct}%` }),
+      rst ? el('span', { class: 'qrst', text: `${rst} 后重置` }) : null),
+    el('div', { class: 'qbar' },
+      el('div', { class: `qfill ${quotaTone(b.pct)}`, style: `width:${Math.max(0, Math.min(100, b.pct))}%` })));
+}
+
+function buildQuotaCard(kind) {
+  const box = el('div', { class: 'qcard' });
+  const paint = () => {
+    box.innerHTML = '';
+    const refBtn = el('button', { class: 'qref', type: 'button', text: '↻ 刷新', onclick: async () => {
+      refBtn.disabled = true;
+      refBtn.textContent = '刷新中…';
+      await loadQuota(true);
+      paint();
+    } });
+    if (kind === 'dsh') {
+      const ds = state.quota && state.quota.deepseek;
+      const val = (ds && ds.ok && ds.totalBalance != null)
+        ? `${ds.currency === 'USD' ? '$' : '¥'}${ds.totalBalance}` : '—';
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: `DeepSeek API 余额：${val}` }),
+        refBtn));
+      return;
+    }
+    const gp = state.quota && state.quota.geminiPool;
+    const accs = (gp && Array.isArray(gp.accounts)) ? gp.accounts : [];
+    if (!gp || !gp.running || !accs.length) {
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: gp && gp.running ? '账号池：未登录账号' : '账号池：未连接 CLIProxyAPI' }),
+        refBtn));
+      return;
+    }
+    accs.forEach((a, idx) => {
+      if (idx > 0) box.append(el('div', { class: 'qdiv' }));
+      const name = String(a.email || `账号 ${idx + 1}`).split('@')[0];
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: name }),
+        idx === 0 ? refBtn : null));
+      if (a.gemini) {
+        box.append(el('div', { class: 'qsec', text: 'Gemini' }));
+        const r5 = renderBucketRow('5h 限额', a.gemini.h5);
+        const rw = renderBucketRow('周限额', a.gemini.weekly);
+        if (r5) box.append(r5);
+        if (rw) box.append(rw);
+      }
+      if (a.claude) {
+        box.append(el('div', { class: 'qsec', text: 'Claude / GPT' }));
+        const r5 = renderBucketRow('5h 限额', a.claude.h5);
+        const rw = renderBucketRow('周限额', a.claude.weekly);
+        if (r5) box.append(r5);
+        if (rw) box.append(rw);
+      }
+    });
+  };
+  paint();
+  return box;
+}
+
+function acpModelSupportsLevel(modelId) {
+  const id = String(modelId || '').trim().toLowerCase();
+  if (!id) return false;
+  if (id.startsWith('gemini-pro-orchestrator') || id.startsWith('gpt-oss-')) return false;
+  return true;
+}
+
+function normPath(p) {
+  return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function acpToken() {
+  try { return (typeof localStorage !== 'undefined' ? localStorage.getItem(ACP_TOKEN_KEY) : '') || ''; }
+  catch { return ''; }
+}
+
+function setAcpToken(t) {
+  try {
+    if (t && t.trim()) localStorage.setItem(ACP_TOKEN_KEY, t.trim());
+    else localStorage.removeItem(ACP_TOKEN_KEY);
+  } catch {}
+}
+
+function isAcpSession(sid) {
+  return String(sid || '').startsWith('acp:');
+}
+
+function acpTaskIdOf(sid) {
+  return String(sid || '').replace(/^acp:/, '');
+}
+
+async function acpApi(path, { method = 'GET', body } = {}) {
+  const tok = acpToken();
+  const res = await fetch('/acp' + path, {
+    method,
+    headers: {
+      ...(body ? { 'content-type': 'application/json' } : {}),
+      ...(tok ? { authorization: `Bearer ${tok}` } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) {
+    const msg = (data && (data.error || data.message)) || res.statusText || `HTTP ${res.status}`;
+    const e = new Error(String(msg));
+    e.status = res.status;
+    throw e;
+  }
+  return data;
+}
+
+function parseEventData(ev) {
+  if (!ev || ev.data == null) return {};
+  if (typeof ev.data === 'object') return ev.data;
+  try { return JSON.parse(ev.data); } catch { return { text: String(ev.data) }; }
+}
+
+function mapTaskToSession(t) {
+  const agent = t.agentId || 'acp';
+  const badge = agent === 'agy' ? 'AGY' : agent === 'dsh' ? 'DSH·ACP' : agent.toUpperCase();
+  const title = (t.title && t.title !== t.id) ? t.title : `${badge} 会话 (${t.id.slice(0, 6)})`;
+  const ts = Date.parse(t.last_active_at || t.created_at || '') || Date.now();
+  const wf = String(t.workflow_status || '').toLowerCase();
+  const running = wf === 'running' || wf === 'busy' || wf === 'in_progress' || wf === 'working';
+  return {
+    sessionId: 'acp:' + t.id,
+    acpTaskId: t.id,
+    acpAgentId: agent,
+    acpBadge: badge,
+    title,
+    cwd: t.cwdDisplay || t.cwd || '',
+    updatedAt: ts,
+    running,
+    model: t.model || '',
+    lastMessage: t.model ? { text: `${badge} · ${t.model}` } : null,
+  };
+}
+
+async function loadAcpTasks() {
+  if (!acpToken()) {
+    state.acpSessions = [];
+    state.acpAllTasks = [];
+    state.acpError = '';
+    return [];
+  }
+  try {
+    const raw = await acpApi('/api/v1/tasks');
+    const all = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.tasks) ? raw.tasks : []);
+    state.acpAllTasks = all;
+    state.acpError = '';
+    const rootTask = all.find(t => t && t.isRoot);
+    const rootId = rootTask ? rootTask.id : null;
+    const top = all.filter(t => t && !t.isRoot && !t.deleted_at && (!t.parent_id || t.parent_id === rootId));
+    top.sort((a, b) => (Date.parse(b.last_active_at || b.created_at || '') || 0) - (Date.parse(a.last_active_at || a.created_at || '') || 0));
+    state.acpSessions = top.map(mapTaskToSession);
+    return state.acpSessions;
+  } catch (e) {
+    state.acpError = e.status === 401 ? 'ACP Token 无效或已过期，请重新填写' : (e.message || '加载失败');
+    return state.acpSessions || [];
+  }
+}
+
+async function createAcpTask(agentId, cwd) {
+  const created = await acpApi('/api/v1/tasks', {
+    method: 'POST',
+    body: { agentId, ...(cwd ? { cwd } : {}) },
+  });
+  const t = created.task || created;
+  const mapped = mapTaskToSession({
+    ...t,
+    agentId: t.agentId || agentId,
+    cwd: t.cwd || cwd || 'D:/Vibe',
+    created_at: t.createdAt || t.created_at || new Date().toISOString(),
+  });
+  state.acpSessions = [mapped, ...(state.acpSessions || []).filter(x => x.sessionId !== mapped.sessionId)];
+  return mapped;
+}
+
+async function acpTaskMeta(sid) {
+  const taskId = acpTaskIdOf(sid);
+  const t = await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
+  const opts = Array.isArray(t && t.configOptions) ? t.configOptions : [];
+  const modelOpt = opts.find(o => o && o.id === 'model');
+  const effortOpt = opts.find(o => o && (o.id === 'thought_level' || o.id === 'reasoning_effort' || o.id === 'thinking'));
+  const efforts = ((effortOpt && effortOpt.options) || []).map(o => ({
+    id: o.value || o.id,
+    name: o.name || o.label || o.value || o.id,
+  }));
+  const rawOpts = (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length)
+    ? modelOpt.options.map(o => ({ id: o.value || o.id, name: o.name || o.label || o.value || o.id }))
+    : ACP_PRESET_MODELS.filter(m => m.id).map(m => ({ id: m.id, name: m.label }));
+  const isAgy = (t && t.agentId === 'agy') || rawOpts.some(m => String(m.id).startsWith('gemini-4-'));
+  const agyEfforts = efforts.length ? efforts : (isAgy ? ACP_THOUGHT_LEVELS.map(lv => ({ id: lv.id, name: lv.label })) : []);
+  const rawModels = rawOpts.map(m => ({
+    id: m.id,
+    name: m.name,
+    reasoning: (agyEfforts.length && acpModelSupportsLevel(m.id)) ? { efforts: agyEfforts } : undefined,
+  }));
+  const curModel = (modelOpt && modelOpt.currentValue) || (t && t.model) || '';
+  const curEffort = acpModelSupportsLevel(curModel) ? ((effortOpt && effortOpt.currentValue) || '') : '';
+  const modeOpt = opts.find(o => o && o.id === 'mode');
+  const modeOptions = ((modeOpt && modeOpt.options) || []).map(o => ({
+    value: o.value || o.id,
+    name: o.name || o.label || o.value || o.id,
+    description: o.description || '',
+  }));
+  const modeCurrent = (modeOpt && modeOpt.currentValue) || (t && t.mode) || '';
+  return {
+    groups: [{ id: 'acp', name: 'ACP', models: rawModels }],
+    current: {
+      provider: 'acp',
+      model: curModel,
+      reasoningEffort: curEffort,
+      effortConfigId: (effortOpt && effortOpt.id) || (isAgy ? 'thought_level' : ''),
+    },
+    modeOptions,
+    modeCurrent,
+  };
+}
+
+async function acpSetMode(sid, value) {
+  const taskId = acpTaskIdOf(sid);
+  return acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/mode`, {
+    method: 'PUT',
+    body: { value },
+  });
+}
+
+async function acpSetModel(sid, modelId, reasoningEffort, effortConfigId = '') {
+  const taskId = acpTaskIdOf(sid);
+  if (modelId) {
+    await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/model`, {
+      method: 'PUT',
+      body: { value: modelId },
+    });
+  }
+  if (reasoningEffort) {
+    let cfgId = effortConfigId;
+    if (!cfgId) {
+      const t = await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}`).catch(() => null);
+      const opts = Array.isArray(t && t.configOptions) ? t.configOptions : [];
+      const found = opts.find(o => o && (o.id === 'thought_level' || o.id === 'reasoning_effort' || o.id === 'thinking'));
+      cfgId = (found && found.id) || 'reasoning_effort';
+    }
+    await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/config/${encodeURIComponent(cfgId)}`, {
+      method: 'PUT',
+      body: { value: reasoningEffort },
+    });
+  }
+}
+
+async function acpUploadAttachment(sid, file) {
+  const taskId = acpTaskIdOf(sid);
+  const fd = new FormData();
+  fd.append('file', file, file.name || 'file');
+  const res = await fetch(`/acp/api/v1/tasks/${encodeURIComponent(taskId)}/attachments`, {
+    method: 'POST',
+    headers: acpToken() ? { authorization: `Bearer ${acpToken()}` } : {},
+    body: fd,
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) throw new Error((data && data.error) || `附件上传失败 (${res.status})`);
+  const isImg = /^image\//i.test(file.type || '');
+  return {
+    kind: isImg ? 'image' : 'file',
+    attachmentId: data.attachmentId || data.id,
+    displayName: data.displayName || file.name || 'file',
+    mimeType: data.mimeType || file.type || 'application/octet-stream',
+  };
+}
+
+function acpOpenStream(sid, { onEvent, onState } = {}) {
+  const taskId = acpTaskIdOf(sid);
+  let stopped = false;
+  let es = null;
+  let timer = null;
+
+  async function connect() {
+    if (stopped) return;
+    try {
+      const r = await acpApi('/api/v1/sse-ticket', { method: 'POST', body: {} });
+      if (stopped || !r || !r.ticket) return;
+      es = new EventSource(`/acp/api/v1/tasks/${encodeURIComponent(taskId)}/events/stream?ticket=${encodeURIComponent(r.ticket)}`);
+      es.onopen = () => { if (!stopped) onState?.('open'); };
+      es.onmessage = (ev) => {
+        if (stopped) return;
+        try { onEvent?.(JSON.parse(ev.data)); } catch { onEvent?.({}); }
+      };
+      es.onerror = () => {
+        if (es) { try { es.close(); } catch {} es = null; }
+        if (stopped) return;
+        onState?.('closed');
+        timer = setTimeout(connect, 3000);
+      };
+    } catch (e) {
+      if (stopped) return;
+      onState?.('closed', e);
+      timer = setTimeout(connect, 4000);
+    }
+  }
+  connect();
+  return {
+    close() {
+      stopped = true;
+      clearTimeout(timer);
+      if (es) { try { es.close(); } catch {} es = null; }
+    },
+  };
+}
+
+async function acpSend(sid, text, attachments = []) {
+  const taskId = acpTaskIdOf(sid);
+  return acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/prompt`, {
+    method: 'POST',
+    body: {
+      text: text || '(附件)',
+      ...(attachments && attachments.length ? { attachments } : {}),
+    },
+  });
+}
+
+async function acpCancel(sid) {
+  const taskId = acpTaskIdOf(sid);
+  return acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+async function acpRespondPermission(taskId, requestId, optionId) {
+  return acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/permissions/${encodeURIComponent(requestId)}`, {
+    method: 'POST',
+    body: { optionId },
+  });
+}
+
+function acpEventsToMessages(events) {
+  const out = [];
+  for (const ev of (events || [])) {
+    const d = parseEventData(ev);
+    const id = 'acp-ev-' + (ev.id ?? ev.seq ?? out.length);
+    const time = ev.created_at || '';
+    if (ev.type === 'user_message') {
+      out.push({ id, role: 'user', text: d.text || '', blocks: [], time });
+    } else if (ev.type === 'assistant_message') {
+      out.push({ id, role: 'assistant', text: d.text || '', blocks: [], time });
+    } else if (ev.type === 'tool_call') {
+      out.push({
+        id,
+        role: 'assistant',
+        text: '',
+        blocks: [{ type: 'tool-call', callId: d.id || id, name: d.title || d.name || 'tool' }],
+        time,
+      });
+    } else if (ev.type === 'system_message') {
+      const txt = [d.title ? `**${d.title}**` : '', d.body || ''].filter(Boolean).join('\n');
+      if (txt) out.push({ id, role: 'assistant', text: txt, blocks: [], time });
+    } else if (ev.type === 'collaboration_prompt') {
+      const body = String(d.text || '').split('\n').map(l => `> ${l}`).join('\n');
+      if (body) out.push({ id, role: 'assistant', text: `> **子任务回传**\n${body}`, blocks: [], time });
+    } else if (ev.type === 'prompt_error') {
+      out.push({ id, role: 'assistant', text: `⚠️ ${d.message || d.error || '执行出错'}`, blocks: [], time });
+    }
+  }
+  return out;
+}
+
+async function loadAcpSessionData(sid) {
+  const taskId = acpTaskIdOf(sid);
+  const [evRes, snap] = await Promise.all([
+    acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/events?thinking=0&limit=150`),
+    acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/snapshot`),
+  ]);
+  const events = (evRes && evRes.events) || [];
+  const messages = acpEventsToMessages(events);
+  const rt = (snap && snap.runtime) || {};
+  const busy = !!rt.busy || !!(rt.streaming && (rt.streaming.assistant || rt.streaming.thinking));
+  const t = (snap && snap.task) || {};
+  return {
+    messages,
+    busy,
+    model: t.model || '',
+    cwd: t.cwdDisplay || t.cwd || '',
+    contextUsage: rt.contextUsage || null,
+    pendingPermissions: rt.pendingPermissions || [],
+    lastEventSeq: t.lastEventSeq || 0,
+  };
+}
+
+function mapAcpChildStatus(t) {
+  const wf = String(t.workflow_status || '').toLowerCase();
+  if (wf === 'running' || wf === 'busy' || wf === 'in_progress' || wf === 'working') return 'running';
+  if (wf === 'failed' || wf === 'error' || wf === 'cancelled') return 'failed';
+  return 'completed';
+}
+
+async function loadAcpSubagentsFor(sid) {
+  const parentTaskId = acpTaskIdOf(sid);
+  const raw = await acpApi('/api/v1/tasks');
+  const all = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.tasks) ? raw.tasks : []);
+  state.acpAllTasks = all;
+  return all
+    .filter(t => t && !t.deleted_at && t.parent_id === parentTaskId)
+    .map(t => ({
+      sessionId: 'acp:' + t.id,
+      parentSessionId: sid,
+      title: `[${t.agentId || 'acp'}] ${(t.title && t.title !== t.id) ? t.title : t.id.slice(0, 8)}`,
+      desc: t.model || '',
+      mode: 'continuable',
+      status: mapAcpChildStatus(t),
+      startedAt: Date.parse(t.created_at || '') || 0,
+      lastActivityAt: Date.parse(t.last_active_at || t.created_at || '') || 0,
+    }));
+}
+
+async function loadAcpSubagentMessages(childSid) {
+  const taskId = acpTaskIdOf(childSid);
+  const evRes = await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/events?thinking=0&limit=150`);
+  return acpEventsToMessages((evRes && evRes.events) || []);
+}
+return { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, ACP_TOKEN_KEY, acpApi, acpCancel, acpEventsToMessages, acpModelSupportsLevel, acpOpenStream, acpRespondPermission, acpSend, acpSetMode, acpSetModel, acpTaskIdOf, acpTaskMeta, acpToken, acpUploadAttachment, buildQuotaCard, createAcpTask, fmtResetIn, formatQuotaSub, isAcpSession, loadAcpSessionData, loadAcpSubagentMessages, loadAcpSubagentsFor, loadAcpTasks, loadQuota, normPath, setAcpToken };
+})();
+
+// === src/features/steps.js ===
+const __m24 = (() => {
 const { loadStopSummary, paintSession } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
 const { api } = __m6;
+const { acpCancel, isAcpSession } = __m23;
 const { speechAutoOn, stopSpeak } = __m22;
 
 function markBusy(on) {
@@ -4774,7 +5327,8 @@ function fmtElapsed(ms) {
 
 function busyText() {
   if (!state.busy) return '';
-  return state.busySince ? `深度求索中… ${fmtElapsed(Date.now() - state.busySince)}` : '深度求索中…';
+  const verb = isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…';
+  return state.busySince ? `${verb} ${fmtElapsed(Date.now() - state.busySince)}` : verb;
 }
 
 let busyTicker = null;
@@ -4972,10 +5526,14 @@ async function stopRun() {
   const turn = state.turn;
   const startedAt = state.turnStartedAt || state.busySince || 0;
   try {
-    await api('/api/mobile/v1/session/stop', { method:'POST', body: { sessionId: sid } });
+    if (isAcpSession(sid)) {
+      await acpCancel(sid);
+    } else {
+      await api('/api/mobile/v1/session/stop', { method:'POST', body: { sessionId: sid } });
+    }
     markBusy(false); paintProg(true); paintSession();
     // F4：停止成功后再拉这一轮的交代；失败 / 拿不到 turn 都不画卡
-    if (sid === state.sessionId) loadStopSummary(turn, startedAt);
+    if (sid === state.sessionId && !isAcpSession(sid)) loadStopSummary(turn, startedAt);
   } catch (e) { toast('取消失败：' + (e.message || e)); }
 }
 
@@ -5032,7 +5590,7 @@ function paintProg(force = false) {
     strip.append(el('div', { class:'row' }, el('span', { class:'cur', text:'实时连接断开，重连中…' })));
   } else if (mode === 'run') {
     const label = total ? `第 ${idx || 1}/${total} 步` : `已跑 ${state.steps.length} 步`;
-    const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : '深度求索中…');
+    const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : (isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…'));
     const live = el('span', { class:'ltext', 'aria-live':'polite' },
       el('b', { text: label }),
       summary ? el('span', { class:'cur', text: summary }) : null);
@@ -5139,14 +5697,14 @@ return { applyLiveSteps, beginTurn, endTurn, findTodoPhase, fmtElapsed, markBusy
 })();
 
 // === src/features/stop-summary.js ===
-const __m24 = (() => {
+const __m25 = (() => {
 const { paintSession } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
 const { saveDraft } = __m10;
 const { api } = __m6;
-const { fmtElapsed } = __m23;
+const { fmtElapsed } = __m24;
 
 function turnFromFrame(frame, ev) {
   const candidates = [
@@ -5322,7 +5880,7 @@ return { loadStopSummary, normalizeStopSummary, renderStopCard, revealStopCard, 
 })();
 
 // === src/core/theme.js ===
-const __m25 = (() => {
+const __m26 = (() => {
 const { SKIN_KEY, THEME_KEY } = __m1;
 
 function applyTheme(mode) {
@@ -5345,20 +5903,21 @@ return { applySkin, applyTheme };
 })();
 
 // === src/features/session-actions.js ===
-const __m26 = (() => {
+const __m27 = (() => {
 const { openGit, openSession, paintSession, refreshAll, render } = __m0;
 const { APP_VERSION } = __m12;
 const { FALLBACK_COMMANDS, LS, SKIN_KEY, THEME_KEY } = __m1;
 const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
-const { applySkin, applyTheme } = __m25;
+const { applySkin, applyTheme } = __m26;
 const { saveListCache } = __m5;
 const { api } = __m6;
 const { setNetMode } = __m7;
 const { openSheet } = __m13;
 const { openInfoBox } = __m11;
 const { openFileDrawer, samePath } = __m15;
+const { acpSetModel, acpTaskMeta, buildQuotaCard, isAcpSession, loadQuota } = __m23;
 
 function workspaceOf(sessionId) {
   for (const w of state.workspaces) {
@@ -5822,7 +6381,10 @@ async function reloadApp() {
 
 async function loadModel() {
   try {
-    const r = await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
+    if (isAcpSession(state.sessionId)) loadQuota().catch(() => {});
+    const r = isAcpSession(state.sessionId)
+      ? await acpTaskMeta(state.sessionId)
+      : await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
     state.modelGroups = r.groups || [];
     state.modelMeta = r.current || null;
     let label = null;
@@ -5836,9 +6398,25 @@ async function loadModel() {
     state.model = label;
     if (ui.modelEl) {
       const b = ui.modelEl.querySelector('b');
-      if (b) b.textContent = String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+      if (b) {
+        b.textContent = isAcpSession(state.sessionId)
+          ? String(label || '模型')
+          : String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+      }
     }
-    if (ui.effortEl) ui.effortEl.textContent = (cur && cur.reasoningEffort) || '推理';
+    if (isAcpSession(state.sessionId)) {
+      state.acpModeOptions = r.modeOptions || [];
+      if (r.modeCurrent !== undefined) state.permCurrent = r.modeCurrent;
+      try { ui.paintPerm?.(); } catch {}
+    }
+    if (ui.effortEl) {
+      if (isAcpSession(state.sessionId)) {
+        ui.effortEl.style.display = 'none';
+      } else {
+        ui.effortEl.style.display = '';
+        ui.effortEl.textContent = (cur && cur.reasoningEffort) || '推理';
+      }
+    }
   } catch {}
 }
 
@@ -5848,15 +6426,21 @@ function openModelPicker() {
   const groups = state.modelGroups || [];
   if (!groups.length) { toast('这个会话拿不到模型列表'); return; }
   const cur = state.modelMeta || null;
+  const isAcp = isAcpSession(state.sessionId);
+  const sess = isAcp ? (state.acpSessions || []).find(x => x.sessionId === state.sessionId) : null;
+  const isDsh = (sess && sess.acpAgentId === 'dsh') || groups.some(g => (g.models || []).some(m => /^deepseek/i.test(m.name || m.id || '')));
+  const headerNode = isAcp
+    ? buildQuotaCard(isDsh ? 'dsh' : 'agy')
+    : (state.quota && state.quota.deepseek && state.quota.deepseek.ok ? buildQuotaCard('dsh') : null);
   const items = [];
   for (const g of groups) {
     for (const m of (g.models || [])) {
       const isCur = !!(cur && cur.provider === g.id && cur.model === m.id);
-      // 同一模型在两个来源下会重复出现：副标题写清来源，当前项打勾，避免「四个一样的选项」
-      const sub = [g.name || g.id, isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
+      const label = m.name || m.id;
+      const sub = [!isAcp ? (g.name || g.id) : '', isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
         .filter(Boolean).join(' · ');
       items.push({
-        label: m.name || m.id,
+        label,
         sub,
         icon: '◈',
         checked: isCur,
@@ -5864,7 +6448,7 @@ function openModelPicker() {
       });
     }
   }
-  openSheet(items, `模型 · 当前 ${state.model || '?'}`);
+  openSheet(items, '选择模型', headerNode);
 }
 
 
@@ -5881,9 +6465,14 @@ function pickEffort(provider, m) {
 
 async function applyModel(provider, model, reasoningEffort) {
   try {
-    await api('/api/mobile/v1/session/select-model', { method:'POST', body: {
-      sessionId: state.sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}),
-    }});
+    if (isAcpSession(state.sessionId)) {
+      const effCfg = state.modelMeta && state.modelMeta.effortConfigId;
+      await acpSetModel(state.sessionId, model, reasoningEffort, effCfg);
+    } else {
+      await api('/api/mobile/v1/session/select-model', { method:'POST', body: {
+        sessionId: state.sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}),
+      }});
+    }
     await loadModel();
     if (state.view === 'session') paintSession();
   } catch (e) { toast('切换模型失败：' + (e.message || e)); }
@@ -5892,7 +6481,7 @@ return { createWorkspaceAt, ensureCommands, forkSessionAt, loadArchived, loadMod
 })();
 
 // === src/core/sse.js ===
-const __m27 = (() => {
+const __m28 = (() => {
 const { onFrame } = __m0;
 const { state } = __m2;
 const { apiUrl } = __m6;
@@ -5950,14 +6539,15 @@ return { openStream };
 })();
 
 // === src/features/subagents.js ===
-const __m28 = (() => {
+const __m29 = (() => {
 const { paint, render, repaintSessionKeepingScroll } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
 const { mdToHtml } = __m18;
 const { api } = __m6;
-const { fmtElapsed } = __m23;
+const { acpCancel, isAcpSession, loadAcpSubagentMessages, loadAcpSubagentsFor } = __m23;
+const { fmtElapsed } = __m24;
 
 const SUB_META = {
   running: { cls:'run', dot:'run', label:'跑中' },
@@ -6069,11 +6659,18 @@ async function loadSubagents(sid, { force = false } = {}) {
   if (state.subagentsLoading) return;
   state.subagentsLoading = true;
   try {
-    const r = await api(`/api/mobile/v1/subagents?sessionId=${encodeURIComponent(sid)}`);
+    let list;
+    let parentAvailable = true;
+    if (isAcpSession(sid)) {
+      list = await loadAcpSubagentsFor(sid);
+    } else {
+      const r = await api(`/api/mobile/v1/subagents?sessionId=${encodeURIComponent(sid)}`);
+      if (state.sessionId !== sid) return;
+      list = (Array.isArray(r && r.entries) ? r.entries : [])
+        .map(entry => normalizeSubagent(entry, sid)).filter(Boolean);
+      parentAvailable = !(r && r.parentAvailable === false);
+    }
     if (state.sessionId !== sid) return;
-    const list = (Array.isArray(r && r.entries) ? r.entries : [])
-      .map(entry => normalizeSubagent(entry, sid)).filter(Boolean);
-    const parentAvailable = !(r && r.parentAvailable === false);
     const sigOf = (items, parent) => JSON.stringify([parent, items.map(e => [e.sessionId, e.status, e.title, e.mode])]);
     const before = sigOf(state.subagents, state.subagentsParentAvailable);
     state.subagents = list;
@@ -6212,11 +6809,15 @@ async function interruptSubagent(entry) {
   const ok = confirm(`打断「${entry.title}」？\n这一轮会停下，已完成的步骤不会回滚。`);
   if (!ok) return;
   try {
-    await api('/api/mobile/v1/subagents/interrupt', { method:'POST', body: {
-      sessionId: entry.sessionId,
-      childSessionId: entry.sessionId,
-      parentSessionId: entry.parentSessionId || state.sessionId,
-    }});
+    if (isAcpSession(entry.sessionId)) {
+      await acpCancel(entry.sessionId);
+    } else {
+      await api('/api/mobile/v1/subagents/interrupt', { method:'POST', body: {
+        sessionId: entry.sessionId,
+        childSessionId: entry.sessionId,
+        parentSessionId: entry.parentSessionId || state.sessionId,
+      }});
+    }
     toast('已打断');
     await loadSubagents(state.sessionId, { force:true });
     if (state.subagent && state.subagent.sessionId === entry.sessionId) {
@@ -6297,10 +6898,15 @@ async function loadSubagentMessages({ silent = false } = {}) {
     if (entry.mode !== 'one-shot' && entry.mode !== 'continuable') {
       throw new Error('这个子代理没有可读的消息模式（mode）');
     }
-    const r = await api(`/api/mobile/v1/session/messages?sessionId=${encodeURIComponent(entry.sessionId)}`
-      + `&parentSessionId=${encodeURIComponent(parent)}&mode=${encodeURIComponent(entry.mode)}`);
+    let items;
+    if (isAcpSession(entry.sessionId)) {
+      items = await loadAcpSubagentMessages(entry.sessionId);
+    } else {
+      const r = await api(`/api/mobile/v1/session/messages?sessionId=${encodeURIComponent(entry.sessionId)}`
+        + `&parentSessionId=${encodeURIComponent(parent)}&mode=${encodeURIComponent(entry.mode)}`);
+      items = Array.isArray(r && r.items) ? r.items : [];
+    }
     if (!state.subagent || state.subagent.sessionId !== entry.sessionId) return;
-    const items = Array.isArray(r && r.items) ? r.items : [];
     const sig = items.map(m => String((m && m.id) || '')).join('|') + ':' + items.length;
     const changed = sig !== state.subagentMsgSig;
     state.subagentError = '';
@@ -6367,14 +6973,15 @@ return { SUB_META, goBackFromSubagent, interruptSubagent, loadSubagentMessages, 
 })();
 
 // === src/features/queue-cards.js ===
-const __m29 = (() => {
-const { paint, paintSession, refreshAll } = __m0;
+const __m30 = (() => {
+const { loadMessages, paint, paintSession, refreshAll } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
 const { saveDraft } = __m10;
 const { api } = __m6;
 const { syncBadge } = __m8;
+const { acpRespondPermission } = __m23;
 
 function queueText(it) {
   const c = (it && it.message && it.message.content) || (it && it.content) || [];
@@ -6596,6 +7203,18 @@ function renderCard(c) {
 
 async function respondApproval(d, outcome, c) {
   try {
+    if (d.acpTaskId) {
+      const opts = d.acpOptions || [];
+      const wantAllow = outcome !== 'rejected';
+      const picked = opts.find(o => wantAllow
+        ? /allow/i.test(o.kind || o.optionId || o.name || '')
+        : /reject|deny/i.test(o.kind || o.optionId || o.name || '')) || opts[0];
+      await acpRespondPermission(d.acpTaskId, d.acpRequestId, picked ? (picked.optionId || picked.id) : (wantAllow ? 'allow' : 'deny'));
+      await dismissCard(c);
+      state.cards = state.cards.filter(x => x !== c); paint();
+      loadMessages(true);
+      return;
+    }
     await api('/api/mobile/v1/approval/respond', { method:'POST', body: {
       rpcId: d.rpcId || (c && c.data && c.data.rpcId),
       sessionId: d.sessionId || state.sessionId,
@@ -6635,20 +7254,21 @@ return { cancelQueueEdit, pruneCards, pushCard, queueOpen, queueState, renderCar
 })();
 
 // === src/features/sync.js ===
-const __m30 = (() => {
+const __m31 = (() => {
 const { paint, paintSession, render } = __m0;
 const { state, ui } = __m2;
 const { clearLocalCaches, readMsgCache, saveListCache, saveMsgCache } = __m5;
 const { api } = __m6;
-const { openStream } = __m27;
+const { openStream } = __m28;
 const { markOpened, markRead, markSessionSeen, syncBadge } = __m8;
 const { closeDrawer, paintOpenDrawer } = __m14;
 const { autoReadLatest, cancelVoiceInput, stopSpeak } = __m22;
-const { applyLiveSteps, beginTurn, endTurn, findTodoPhase, markBusy, paintProg, phaseFromMessages, refreshStepsSheet, resetSteps, samePhase, syncBusyTicker } = __m23;
-const { turnFromFrame } = __m24;
-const { loadSubagents } = __m28;
-const { pushCard } = __m29;
-const { loadModel } = __m26;
+const { applyLiveSteps, beginTurn, endTurn, findTodoPhase, markBusy, paintProg, phaseFromMessages, refreshStepsSheet, resetSteps, samePhase, syncBusyTicker } = __m24;
+const { turnFromFrame } = __m25;
+const { loadSubagents } = __m29;
+const { pushCard } = __m30;
+const { acpOpenStream, acpToken, isAcpSession, loadAcpSessionData, loadAcpTasks } = __m23;
+const { loadModel } = __m27;
 
 async function refreshAll(force=false) {
   const tok = state.token;
@@ -6661,6 +7281,7 @@ async function refreshAll(force=false) {
     state.sessions = s.items || [];
     state.workspaces = w.items || [];
     saveListCache(state.sessions);
+    if (acpToken()) loadAcpTasks().then(() => { if (state.view === 'list') render(); }).catch(() => {});
     // 设备流里记下的「别的会话待处理」：强制刷新拿到的最新列表说没有了就撤掉
     // （缓存响应可能滞后，所以只在 force 时清）
     if (force && state.foreign && state.foreign.size) {
@@ -6707,7 +7328,7 @@ function openSession(s) {
   state.view = 'session';
   state.sessionId = s.sessionId;
   state.sessionTitle = s.title || '(无标题)';
-  state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0;
+  state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0; state.stream = 'idle';
   resetSteps();   // 切会话必须清空过程进度，别把上一个会话的步骤串过来
   state.turn = null; state.turnStartedAt = 0; state.stopSummary = null;
   state.sessionRestore = null;
@@ -6740,7 +7361,9 @@ function openSession(s) {
     requestAnimationFrame(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; });
     setTimeout(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; }, 350);
     // 打开即视为已读（宿主侧有 readAt，图标角标也就跟着掉一个）
-    markRead(state.sessionId).then(() => { refreshAll(true); syncBadge(); });
+    if (!isAcpSession(s.sessionId)) {
+      markRead(state.sessionId).then(() => { refreshAll(true); syncBadge(); });
+    }
   });
   // 兜底轮询：SSE 走不通时这条就是主通道，1.5 秒一次，保证"发完马上能看到"。
   // SSE 通的时候它会先到，轮询只是补漏（1.5s 内没有新内容就不会重绘，开销很小）。
@@ -6753,7 +7376,7 @@ function openSession(s) {
     if (Date.now() - (state.lastMsgLoad || 0) >= gap) loadMessages();
     // F3 目录有 30 秒缓存：轮询顺手补一次，跑完/派完不用手动刷新
     if (Date.now() - (state.subagentsAt || 0) >= 30000) loadSubagents(state.sessionId);
-    if (state.busy && Date.now() - (state.lastRunCheck || 0) > 3000) {
+    if (state.busy && !isAcpSession(state.sessionId) && Date.now() - (state.lastRunCheck || 0) > 3000) {
       state.lastRunCheck = Date.now();
       syncRunning();
       try { ui.loadStats?.(); } catch {}
@@ -6768,6 +7391,50 @@ function openSession(s) {
 async function loadMessages(force=false, sidOverride=null) {
   const sid = sidOverride || state.sessionId;
   if (!sid) return;
+  if (isAcpSession(sid)) {
+    state.lastMsgLoad = Date.now();
+    try {
+      const r = await loadAcpSessionData(sid);
+      if (state.sessionId !== sid) return;
+      const nextMsgs = r.messages || [];
+      if (nextMsgs.length || !state.messages.some(m => m && m.pending)) {
+        state.messages = nextMsgs;
+      }
+      if (r.model && !state.model) state.model = String(r.model);
+      if (r.cwd) state.sessionCwd = r.cwd;
+      const cu = r.contextUsage;
+      state.ctxInfo = (cu && cu.size) ? { used: cu.used || 0, window: cu.size } : null;
+      try { ui.paintMeta?.(); } catch {}
+      if (r.busy !== state.busy) {
+        if (r.busy) beginTurn(); else endTurn();
+      }
+      const taskId = sid.replace(/^acp:/, '');
+      const perms = r.pendingPermissions || [];
+      const activeIds = new Set(perms.map(p => 'acp:' + (p.requestId || p.id)));
+      state.cards = (state.cards || []).filter(c => !String(c.id).startsWith('acp:') || activeIds.has(c.id));
+      for (const p of perms) {
+        const reqId = p.requestId || p.id;
+        if (!reqId) continue;
+        const cid = 'acp:' + reqId;
+        if (!state.cards.some(c => c.id === cid)) {
+          state.cards.push({
+            kind: 'approval',
+            id: cid,
+            at: Date.now(),
+            data: {
+              acpTaskId: taskId,
+              acpRequestId: reqId,
+              acpOptions: p.options || [],
+              toolName: p.title || '工具调用',
+              reason: 'ACP 工具调用需要你的确认',
+            },
+          });
+        }
+      }
+      if (state.view === 'session') paintSession(force ? { scroll:'bottom' } : {});
+    } catch (e) { console.warn('acp messages', e); }
+    return;
+  }
   const tok = state.token;
   state.lastMsgLoad = Date.now();
   try {
@@ -6812,15 +7479,28 @@ async function loadMessages(force=false, sidOverride=null) {
 function subscribeSession() {
   state.live?.close();
   const sid = state.sessionId;
+  const onState = (st, err) => {
+    state.stream = st;
+    if (!ui.dot) return;
+    ui.dot.className = st === 'open' ? 'dot run' : 'dot';
+    ui.dot.title = st === 'open' ? '实时已连接' : `重连中…${err ? ' ' + (err.message || err) : ''}`;
+    paintProg(true);
+    syncBusyTicker();
+  };
+  if (isAcpSession(sid)) {
+    let t = null;
+    state.live = acpOpenStream(sid, {
+      onState,
+      onEvent: () => {
+        if (state.sessionId !== sid) return;
+        clearTimeout(t);
+        t = setTimeout(() => { if (state.sessionId === sid) loadMessages(false, sid); }, 250);
+      },
+    });
+    return;
+  }
   state.live = openStream(`/api/mobile/v1/session/stream?sessionId=${encodeURIComponent(sid)}&lastSeq=${state.lastSeq}`, {
-    onState: (st, err) => {
-      state.stream = st;
-      if (!ui.dot) return;
-      ui.dot.className = st === 'open' ? 'dot run' : 'dot';
-      ui.dot.title = st === 'open' ? '实时已连接' : `重连中…${err ? ' ' + (err.message || err) : ''}`;
-      paintProg(true);
-      syncBusyTicker();
-    },
+    onState,
     onFrame: f => { if (state.sessionId === sid) onFrame(f); },
   });
 }
@@ -6936,7 +7616,7 @@ return { loadMessages, onFrame, openSession, refreshAll, subscribeDevice, subscr
 })();
 
 // === src/views/pair.js ===
-const __m31 = (() => {
+const __m32 = (() => {
 const { render } = __m0;
 const { APP_VERSION } = __m12;
 const { CACHE_V2, LS } = __m1;
@@ -6944,7 +7624,7 @@ const { state, uuid } = __m2;
 const { el, pasteInto, root } = __m3;
 const { idbInit, idbState } = __m5;
 const { api, friendlyAuthError } = __m6;
-const { refreshAll } = __m30;
+const { refreshAll } = __m31;
 
 function renderPair() {
   const input = el('input', { inputmode:'numeric', maxlength:'6', placeholder:'000000', autocomplete:'one-time-code' });
@@ -7022,7 +7702,7 @@ return { renderPair };
 })();
 
 // === src/features/search.js ===
-const __m32 = (() => {
+const __m33 = (() => {
 const { state } = __m2;
 const { plain } = __m10;
 const { readMsgCache } = __m5;
@@ -7103,7 +7783,7 @@ return { buildSearchResults, hlText, snippetAround };
 })();
 
 // === src/views/list.js ===
-const __m33 = (() => {
+const __m34 = (() => {
 const { render } = __m0;
 const { LS } = __m1;
 const { state } = __m2;
@@ -7116,13 +7796,19 @@ const { openSheet, sheetIconSVG } = __m13;
 const { NAV_ICONS, connPill } = __m11;
 const { openFileDrawer } = __m15;
 const { openPushDiag, openPushSettings } = __m16;
-const { buildSearchResults, hlText } = __m32;
+const { buildSearchResults, hlText } = __m33;
 const { loadTermAgents, renderTerminalTab, termAgents, termToken } = __m21;
-const { loadArchived, newWorkspace, openAbout, openConnInfo, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } = __m26;
-const { openSession, refreshAll } = __m30;
+const { acpToken, loadAcpTasks, normPath, setAcpToken } = __m23;
+const { toast } = __m4;
+const { loadArchived, newWorkspace, openAbout, openConnInfo, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } = __m27;
+const { openSession, refreshAll } = __m31;
 
 function renderList(wrap, opts = {}) {
   if (Date.now() - termAgents.at > 15000) loadTermAgents();
+  if (acpToken() && Date.now() - (state.acpAt || 0) > 15000) {
+    state.acpAt = Date.now();
+    loadAcpTasks().then(() => { if (state.view === 'list' && state.tab === 'all') render(); });
+  }
   const menu = el('button', { class:'ico', text:'☰', 'data-bell':'', onclick: () => openSheet([
     { label:'刷新', icon:'⟳', run: () => refreshAll(true) },
     { label:'新建工作区…', icon:'📁', run: newWorkspace },
@@ -7130,6 +7816,14 @@ function renderList(wrap, opts = {}) {
     { label:'连接信息', icon:'⏱', run: openConnInfo },
     { label:'统计', icon:'📊', run: openStats },
     { label:'终端', icon:'⌘', run: () => { location.href = '/agents/'; } },
+    { label:'多模型 Token', icon:'🔑', run: () => {
+      const next = prompt('输入 WebAgent Token（wat_...），留空清除', acpToken());
+      if (next === null) return;
+      setAcpToken(next);
+      state.acpError = '';
+      if (next.trim()) loadAcpTasks().then(render);
+      else { state.acpSessions = []; render(); }
+    } },
     { label:'关于', icon:'ⓘ', run: openAbout },
     { label:'通知提醒', icon:'🔔', run: openPushSettings },
     { label:'推送诊断', icon:'🩺', run: openPushDiag },
@@ -7153,6 +7847,9 @@ function renderList(wrap, opts = {}) {
   // 老宿主返回全量，loadArchived() 会按「是否出现默认列表里的会话」判断并做差集兜底。
   const tabs = el('div', { class:'tabs' },
     el('b', { class: state.tab === 'all' ? 'on' : '', text:'全部会话', onclick: () => { state.tab = 'all'; if (state.searchQ) state.searchItems = buildSearchResults(state.searchQ.trim().toLowerCase()); render(); } }),
+    el('b', { class: state.tab === 'acp' ? 'on' : '', text:'多模型', onclick: () => {
+      state.tab = 'acp'; state.searchItems = null; render(); loadAcpTasks().then(() => { if (state.view === 'list' && state.tab === 'acp') render(); });
+    } }),
     el('b', { class: state.tab === 'archived' ? 'on' : '', text:'已归档', onclick: () => {
       state.tab = 'archived'; state.archived = null; state.searchItems = null; render(); loadArchived();
     } }),
@@ -7182,6 +7879,49 @@ function renderList(wrap, opts = {}) {
 
   if (state.tab === 'terminal') {
     renderTerminalTab(main);
+    wrap.append(main);
+    return;
+  }
+
+  if (state.tab === 'acp') {
+    const tok = acpToken();
+    if (!tok || state.acpError) {
+      const inp = el('input', { type:'password', placeholder:'粘贴 WebAgent Token（wat_...）', value: tok,
+        style:'width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);margin:8px 0;font-size:14px' });
+      const saveBtn = el('button', { class:'btn primary', text:'连接多模型后端', onclick: async () => {
+        const v = (inp.value || '').trim();
+        if (!v) { toast('请先粘贴 Token'); return; }
+        setAcpToken(v);
+        state.acpError = '';
+        await loadAcpTasks();
+        render();
+      }});
+      main.append(el('div', { class:'card', style:'margin-top:8px' },
+        el('div', { class:'ct', text:'连接 Gemini / DSH (ACP)' }),
+        el('div', { class:'cmeta', text: state.acpError || '首次使用请粘贴 WebAgent 登录 Token，之后自动保存在本机。' }),
+        inp,
+        el('div', { class:'acts' }, saveBtn)));
+      wrap.append(main);
+      return;
+    }
+    const q = (state.searchQ || '').trim().toLowerCase();
+    const items = (state.acpSessions || []).filter(s => !q || (s.title || '').toLowerCase().includes(q) || (s.acpBadge || '').toLowerCase().includes(q));
+    if (!items.length) {
+      main.append(el('div', { class:'empty', text:'还没有多模型会话，点右上角 ＋ 新建或下拉刷新' }));
+    } else {
+      for (const s of items) {
+        const dotCls = s.running ? 'dot run' : 'dot';
+        main.append(el('div', { class:'row', onclick: () => openSession(s) },
+          el('span', { class: dotCls }),
+          el('div', { class:'body' },
+            el('div', { class:'t' },
+              el('span', { class:'wsmark', style:'margin-right:6px', text: s.acpBadge || 'ACP' }),
+              el('span', { class:'title', text: s.title || '(无标题)' }),
+              el('span', { class:'time', text: fmtTime(s.updatedAt) })),
+            s.lastMessage && s.lastMessage.text ? el('div', { class:'p', text: s.lastMessage.text }) : null)));
+      }
+    }
+    if (!opts.noPull) installPullToRefresh(main);
     wrap.append(main);
     return;
   }
@@ -7249,6 +7989,7 @@ function renderList(wrap, opts = {}) {
         el('div', { class:'t' },
           s.pinned && !opts.hidePin ? el('span', { class:'pinmark', text:'📌' }) : null,
           el('div', { class:'tmain' },
+            s.acpBadge ? el('span', { class:'wsmark', style:'margin-right:6px', text: s.acpBadge }) : null,
             el('span', { class:'title', text: s.title || '(无标题)' }),
             opts.showWs ? el('span', { class:'wsmark', text: (workspaceOf(s.sessionId) || {}).title || '' }) : null),
           el('span', { class:'time', text: fmtTime(s.updatedAt) })),
@@ -7314,8 +8055,9 @@ function renderList(wrap, opts = {}) {
   for (const w of state.workspaces) {
     groups.set(`w:${w.workspaceId}`, { key: `w:${w.workspaceId}`, name: w.title || w.path, path: w.path, git: w.git, items: [] });
   }
-  for (const s of state.sessions) {
-    const w = workspaceOf(s.sessionId);
+  const allSessions = [...state.sessions, ...(acpToken() ? (state.acpSessions || []) : [])];
+  for (const s of allSessions) {
+    const w = workspaceOf(s.sessionId) || (s.cwd ? state.workspaces.find(x => normPath(x.path) === normPath(s.cwd)) : null);
     const key = w ? `w:${w.workspaceId}` : `c:${s.cwd || '(未登记)'}`;
     if (!groups.has(key)) {
       const name = w ? (w.title || w.path) : (s.cwd ? s.cwd.split(/[\\/]/).pop() : '(未登记目录)');
@@ -7382,7 +8124,7 @@ return { renderList };
 })();
 
 // === src/views/new-session.js ===
-const __m34 = (() => {
+const __m35 = (() => {
 const { render } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
@@ -7390,10 +8132,14 @@ const { toast } = __m4;
 const { api } = __m6;
 const { openSheet, sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
-const { createWorkspaceAt, openWorkspacePicker } = __m26;
-const { openSession, refreshAll } = __m30;
+const { createWorkspaceAt, openWorkspacePicker } = __m27;
+const { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, buildQuotaCard, createAcpTask, formatQuotaSub, loadQuota } = __m23;
+const { openSession, refreshAll } = __m31;
 
 function renderNewSession(wrap) {
+  if (acpToken() && Date.now() - (state.quotaAt || 0) > 60000) {
+    loadQuota().catch(() => {});
+  }
   const back = el('button', { class:'ico', html:sheetIconSVG('chevronLeft'), title:'返回', 'aria-label':'返回',
     onclick: () => { state.view = 'list'; render(); } });
   wrap.append(heroBackHeader('新会话', '写完直接发第一条', back));
@@ -7434,6 +8180,47 @@ function renderNewSession(wrap) {
     el('span', { class:'ci', html:sheetIconSVG('git') }),
     el('b', { text: state.newIsolate ? '隔离工作树' : '共享工作区' }));
 
+  // 第二步：选模型（合并 DSH 原生与 Antigravity / DSH ACP；支持 Level 时两步选完并合并标注在芯片上）
+  const curChoice = state.newModelChoice || { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' };
+  const isNative = !curChoice.agentId || curChoice.agentId === 'native';
+  const pickNewLevel = (m) => {
+    openSheet(ACP_THOUGHT_LEVELS.map(lv => ({
+      label: lv.label,
+      icon: '·',
+      checked: curChoice.modelId === m.id && (curChoice.effort || 'high') === lv.id,
+      run: () => {
+        state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: lv.id, label: `${m.label} · ${lv.label}` };
+        render();
+      },
+    })), `思考强度 · ${m.label}`);
+  };
+  const modelChip = el('button', { class:'chip2' + (!isNative ? ' on' : ''), title:'选择对话模型', onclick: () => {
+    const openDeepSeekModels = () => openSheet([
+      { label:'DSH 原生', sub:'桌面宿主会话', icon:'⌘', checked: isNative,
+        run: () => { state.newModelChoice = { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' }; render(); } },
+      { label:'DSH (ACP)', sub:'跨模型协作会话', icon:'⌘', checked: curChoice.agentId === 'dsh',
+        run: () => { state.newModelChoice = { agentId: 'dsh', modelId: '', effort: '', label: 'DSH (ACP)' }; render(); } },
+    ], 'DeepSeek', buildQuotaCard('dsh'));
+    const openAgyModels = () => openSheet(ACP_PRESET_MODELS.filter(m => m.agentId === 'agy').map(m => ({
+      label: m.label,
+      icon: '◈',
+      checked: curChoice.agentId === 'agy' && curChoice.modelId === m.id,
+      run: () => {
+        if (!m.hasLevels) {
+          state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: '', label: m.label };
+          render();
+          return;
+        }
+        pickNewLevel(m);
+      },
+    })), 'Gemini / Antigravity', buildQuotaCard('agy'));
+    openSheet([
+      { label:'DeepSeek (DSH)', sub: formatQuotaSub('dsh'), icon:'⌘', checked: isNative || curChoice.agentId === 'dsh', run: openDeepSeekModels },
+      { label:'Gemini / Antigravity', sub: formatQuotaSub('agy'), icon:'◈', checked: curChoice.agentId === 'agy', run: openAgyModels },
+    ], '选择厂商');
+  }}, el('span', { class:'ci', html: sheetIconSVG(curChoice.agentId === 'agy' ? 'spark' : 'term') }),
+    el('b', { text: curChoice.label || 'DSH 原生' }));
+
   const sendBtn = el('button', { class:'send', text:'↑', title:'创建会话并发送', disabled: true,
     onclick: () => submit() });
 
@@ -7443,6 +8230,24 @@ function renderNewSession(wrap) {
     if (sendBtn.disabled) return;
     sendBtn.disabled = true;
     try {
+      const choice = state.newModelChoice || { agentId: 'native', modelId: '' };
+      if (choice.agentId === 'agy' || choice.agentId === 'dsh') {
+        if (!acpToken()) {
+          toast('请先在「多模型」Tab 填写 WebAgent Token');
+          sendBtn.disabled = false;
+          return;
+        }
+        const created = await createAcpTask(choice.agentId, (ws && ws.path) || 'D:/Vibe');
+        if (choice.modelId || choice.effort) {
+          try { await acpSetModel(created.sessionId, choice.modelId, choice.effort); } catch {}
+        }
+        state.newDraft = '';
+        openSession(created);
+        await new Promise(res => setTimeout(res, 80));
+        if (ui.ta && ui.send) { ui.ta.textContent = text; ui.syncInputButtons?.(); await ui.send(); }
+        else toast('已建多模型会话，但没能自动发出第一条，请手动粘贴');
+        return;
+      }
       const body = {};
       if (state.newWs) body.workspaceId = state.newWs;
       if (state.newIsolate) body.isolate = true;
@@ -7464,7 +8269,7 @@ function renderNewSession(wrap) {
   wrap.append(el('div', { class:'newpage' },
     el('div', { class:'newbox' },
       ta,
-      el('div', { class:'newchips' }, wsChip, isoChip, el('span', { style:'flex:1' }), sendBtn),
+      el('div', { class:'newchips' }, wsChip, modelChip, isNative ? isoChip : null, el('span', { style:'flex:1' }), sendBtn),
       el('div', { class:'newhint', text: state.newIsolate
         ? '会在独立工作树里开会话，改完再合并；适合实验性改动'
         : '直接在当前工作区里开会话；⌘/Ctrl + Enter 也能发' }))));
@@ -7476,7 +8281,7 @@ return { renderNewSession };
 })();
 
 // === src/views/session.js ===
-const __m35 = (() => {
+const __m36 = (() => {
 const { render } = __m0;
 const { resetUi, state, ui, uuid } = __m2;
 const { copyText, decorateCodeCopies, el } = __m3;
@@ -7491,12 +8296,13 @@ const { hydrateImages, openImageFull } = __m17;
 const { openFileDrawer } = __m15;
 const { hydrateAttachments, openFileCard, splitAttachmentNotes, uploadFile } = __m20;
 const { cancelVoiceInput, speakBtnHtml, speakText, speechHoldOn, speechRecogCtor, stopSpeak, voiceState } = __m22;
-const { markBusy, paintProg, stopRun, syncBusyTicker } = __m23;
-const { renderStopCard, revealStopCard, stopSummaryItem } = __m24;
-const { renderSubagentBar, subagentBarItem } = __m28;
-const { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } = __m29;
-const { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } = __m26;
-const { loadMessages, refreshAll } = __m30;
+const { markBusy, paintProg, stopRun, syncBusyTicker } = __m24;
+const { renderStopCard, revealStopCard, stopSummaryItem } = __m25;
+const { renderSubagentBar, subagentBarItem } = __m29;
+const { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } = __m30;
+const { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } = __m27;
+const { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } = __m23;
+const { loadMessages, refreshAll } = __m31;
 
 function repaintSessionKeepingScroll() {
   if (state.view !== 'session' || !ui || !ui.body) return;
@@ -7707,6 +8513,21 @@ function renderSession(wrap) {
     const s = state.sessStats;
     const c = state.ctxInfo || {};
     metabar.replaceChildren();
+    if (isAcpSession(state.sessionId)) {
+      if (c.used && c.window) {
+        metabar.style.display = '';
+        const pct = Math.round((c.used / c.window) * 100);
+        const tone = pct >= 85 ? 'var(--bad)' : pct >= 65 ? 'var(--warn)' : 'var(--fg)';
+        metabar.append(
+          el('span', { style:`font-weight:600;color:${tone}`, text:`上下文 ${pct}%` }),
+          el('span', { text:`${fmtTok(c.used)}/${fmtTok(c.window)}` }),
+        );
+      } else {
+        metabar.style.display = 'none';
+      }
+      return;
+    }
+    metabar.style.display = '';
     if (!s) { metabar.append(el('span', { text:'用量加载中…' })); return; }
     const tps = s.decodeMs > 0 ? Math.round(s.decodeTokens / (s.decodeMs / 1000)) : 0;
     const ttft = (s.ttftSteps && s.ttftMs) ? (s.ttftMs / s.ttftSteps / 1000) : 0;
@@ -7724,6 +8545,7 @@ function renderSession(wrap) {
     for (const p of parts) metabar.append(p);
   }
   async function loadSessionStats() {
+    if (isAcpSession(state.sessionId)) return;
     try {
       const r = await api('/api/mobile/v1/session/stats?sessionId=' + encodeURIComponent(state.sessionId));
       const p = r.projections || {};
@@ -8128,20 +8950,28 @@ function renderSession(wrap) {
     sendBtn.disabled = true;
 
     // 先把还没上传的附件传掉（此时才产生 uploadId，不会过期）
+    const acpAtts = [];
     for (const a of atts) {
+      if (a.acpAtt) { acpAtts.push(a.acpAtt); continue; }
       if (a.uploadId || a.path || !a.file) continue;
       a.uploading = true;
       if (sameSession()) renderAttach();
       try {
-        const up = await uploadFile(a.file, (i, n) => {
-          if (state.sessionId !== sid) return;
-          a.progress = i / n;
-          try { updateAttachProgress(a); } catch {}
-        });
-        const isImg = (a.mediaType || '').startsWith('image/');
-        a.uploadId = isImg ? up.uploadId : null;
-        a.path = isImg ? null : up.path;
-        a.file = null;
+        if (isAcpSession(sid)) {
+          a.acpAtt = await acpUploadAttachment(sid, a.file);
+          acpAtts.push(a.acpAtt);
+          a.file = null;
+        } else {
+          const up = await uploadFile(a.file, (i, n) => {
+            if (state.sessionId !== sid) return;
+            a.progress = i / n;
+            try { updateAttachProgress(a); } catch {}
+          });
+          const isImg = (a.mediaType || '').startsWith('image/');
+          a.uploadId = isImg ? up.uploadId : null;
+          a.path = isImg ? null : up.path;
+          a.file = null;
+        }
       } catch (e) {
         a.uploading = false; state.sending = false;
         if (sameSession()) { renderAttach(); toast('附件上传失败：' + (e.message || e)); }
@@ -8172,9 +9002,13 @@ function renderSession(wrap) {
     saveDraft(sid, '');
 
     try {
-      await api('/api/mobile/v1/session/send', { method:'POST', body: {
-        sessionId: sid, content: blocks, clientMessageId: uuid(),
-      }});
+      if (isAcpSession(sid)) {
+        await acpSend(sid, fullText, acpAtts);
+      } else {
+        await api('/api/mobile/v1/session/send', { method:'POST', body: {
+          sessionId: sid, content: blocks, clientMessageId: uuid(),
+        }});
+      }
       if (sameSession()) {
         markBusy(true);
         await loadMessages(false, sid);
@@ -8248,12 +9082,15 @@ function renderSession(wrap) {
   const wsSel = workspaceOf(state.sessionId);
   const wsName = (wsSel && (wsSel.title || wsSel.path)) ||
     (state.sessionCwd ? String(state.sessionCwd).split(/[\\/]/).filter(Boolean).pop() : '工作区');
-  const modelShort = String(state.model || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+  const modelShort = isAcpSession(state.sessionId)
+    ? String(state.model || '模型')
+    : String(state.model || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
   const effortNow = (state.modelMeta && state.modelMeta.reasoningEffort) || '推理';
   const modelRow = el('button', { class:'chip2', onclick: () => openModelPicker() },
     el('span', { class:'ci', html:NAV_ICONS.model }), el('b', { text: modelShort }));
   const effortRow = el('button', { class:'chip2', onclick: () => openModelPicker() },
     el('b', { text: effortNow }));
+  if (isAcpSession(state.sessionId)) effortRow.style.display = 'none';
 
 
   // 中断运行：正在跑的时候才出现
@@ -8267,15 +9104,23 @@ function renderSession(wrap) {
     const map = {
       'workspace-write': { icon:'🛡', short:'写入', label:'工作区写入', desc:'可写工作区和临时目录；越权操作需要审批' },
       'danger-full-access': { icon:'🔓', short:'全权', label:'完全访问', desc:'不再逐次审批，可直接读写任意路径（危险）' },
-      'auto': { icon:'🤖', short:'自动', label:'自动审查', desc:'由 Auto review 按每次工具调用决定' },
+      'auto': { icon:'🔓', short:'自动', label:'自动模式', desc:'改文件与安全命令自动通过，高危或不可逆操作才询问' },
+      'default': { icon:'🛡', short:'默认', label:'默认询问', desc:'改文件与跑命令都要你逐次确认（最稳）' },
+      'accept-edits': { icon:'✎', short:'改写', label:'自动改写', desc:'改工作区文件自动通过，跑终端命令仍需确认' },
+      'plan': { icon:'ⓘ', short:'规划', label:'仅规划', desc:'只做分析与规划，不直接改文件或执行修改' },
       'custom': { icon:'🛡', short:'自定义', label:'自定义', desc:'当前沙箱/审批组合不在预设表里' },
     };
     return map[name] || { icon:'🛡', short:name ? String(name).slice(0, 4) : '权限', label:name || '未知', desc:'' };
   };
   const permBtn = el('button', { type:'button', class:'chip2 permchip', title:'调整会话权限', onclick: () => openPermissionPicker() });
   function paintPerm() {
+    if (isAcpSession(state.sessionId)) {
+      const hasModes = Array.isArray(state.acpModeOptions) && state.acpModeOptions.length > 0;
+      permBtn.style.display = hasModes ? '' : 'none';
+      if (!hasModes) return;
+    }
     const m = permMeta(state.permCurrent);
-    const danger = state.permCurrent === 'danger-full-access';
+    const danger = state.permCurrent === 'danger-full-access' || state.permCurrent === 'auto';
     const icon = danger ? NAV_ICONS.unlock : NAV_ICONS.shield;
     permBtn.innerHTML = `<span class="ci">${icon}</span><b>${m.short}</b>`;
     permBtn.title = '会话权限：' + m.label;
@@ -8319,6 +9164,29 @@ function renderSession(wrap) {
   }
   function openPermissionPicker() {
     const cur = state.permCurrent || '';
+    if (isAcpSession(state.sessionId)) {
+      const modes = state.acpModeOptions || [];
+      if (!modes.length) { toast('当前会话不支持切换权限模式'); return; }
+      openSheet(modes.map(o => {
+        const meta = permMeta(o.value);
+        const title = meta.label !== '未知' ? meta.label : o.name;
+        return {
+          label: title,
+          sub: meta.desc || o.description || '',
+          icon: meta.icon,
+          checked: cur === o.value,
+          run: async () => {
+            try {
+              await acpSetMode(state.sessionId, o.value);
+              state.permCurrent = o.value;
+              paintPerm();
+              toast('已切换到：' + title);
+            } catch (e) { toast('切换模式失败：' + (e.message || e)); }
+          },
+        };
+      }), '会话权限 · ' + (permMeta(cur).label || cur || '默认'));
+      return;
+    }
     const opts = [
       { value:'workspace-write', icon:'🛡', label:'工作区写入', desc:'可写工作区和临时目录；越权操作需要审批' },
       { value:'danger-full-access', icon:'🔓', label:'完全访问', desc:'不再逐次审批，可直接读写任意路径（危险）' },
@@ -8383,7 +9251,8 @@ function renderSession(wrap) {
   resetUi({ sessionId: state.sessionId, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
-    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+  if (isAcpSession(state.sessionId)) paintMeta();
 
   // 首次绘制必须等 wrap 挂进 #root 之后：render() 在 renderSession 返回后才 append，
   // 而 paintSession 对未连接的 body 会直接 return。以前返回子代理只读页时这里画不出来，
@@ -8648,7 +9517,7 @@ return { paint, paintSession, renderSession, repaintSessionKeepingScroll };
 })();
 
 // === src/views/files.js ===
-const __m36 = (() => {
+const __m37 = (() => {
 const { render } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
@@ -8658,7 +9527,7 @@ const { api, rawText } = __m6;
 const { sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
 const { downloadHostFile, openHostPath } = __m20;
-const { loadRoots, workspaceOf } = __m26;
+const { loadRoots, workspaceOf } = __m27;
 
 async function openFiles(path) {
   state.view = 'files';
@@ -8822,7 +9691,7 @@ return { loadFiles, renderFiles };
 })();
 
 // === src/features/schedule-api.js ===
-const __m37 = (() => {
+const __m38 = (() => {
 const { render } = __m0;
 const { state } = __m2;
 const { el } = __m3;
@@ -9431,7 +10300,7 @@ return { SCHEDULE_FREQ_LABEL, createScheduleFromDraft, deleteSchedule, fmtSchedu
 })();
 
 // === src/views/settings.js ===
-const __m38 = (() => {
+const __m39 = (() => {
 const { render } = __m0;
 const { APP_VERSION } = __m12;
 const { state } = __m2;
@@ -9445,9 +10314,9 @@ const { sheetIconSVG } = __m13;
 const { connPill, heatmap, heroBackHeader, miniBars } = __m11;
 const { alwaysDone, disablePush, enablePush, pushHeartbeat, pushStatus, setAlwaysDone } = __m16;
 const { setSpeechAuto, setSpeechHold, speechAutoOn, speechHoldOn, speechRecogCtor, speechSynthOK } = __m22;
-const { openSchedule } = __m37;
-const { openConnectionSheet, openRecovery, openSkinSheet, openThemeSheet, openVersionCheck, reloadApp } = __m26;
-const { openSession } = __m30;
+const { openSchedule } = __m38;
+const { openConnectionSheet, openRecovery, openSkinSheet, openThemeSheet, openVersionCheck, reloadApp } = __m27;
+const { openSession } = __m31;
 
 async function renderSubPage(wrap) {
   const page = state.subPage || 'conn';
@@ -9757,13 +10626,13 @@ return { renderSettings, renderSubPage };
 })();
 
 // === src/views/subagent-view.js ===
-const __m39 = (() => {
+const __m40 = (() => {
 const { render } = __m0;
 const { state } = __m2;
 const { el } = __m3;
 const { sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
-const { SUB_META, goBackFromSubagent, interruptSubagent, loadSubagentMessages, renderChildMessage, subagentDuration } = __m28;
+const { SUB_META, goBackFromSubagent, interruptSubagent, loadSubagentMessages, renderChildMessage, subagentDuration } = __m29;
 
 function renderSubagentView(wrap) {
   const entry = state.subagent;
@@ -9825,7 +10694,7 @@ return { renderSubagentView };
 })();
 
 // === src/views/schedule.js ===
-const __m40 = (() => {
+const __m41 = (() => {
 const { render } = __m0;
 const { state } = __m2;
 const { el } = __m3;
@@ -9833,7 +10702,7 @@ const { toast } = __m4;
 const { fmtTime } = __m10;
 const { openSheet, sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
-const { SCHEDULE_FREQ_LABEL, createScheduleFromDraft, deleteSchedule, fmtScheduleAt, loadSchedule, loadScheduleDetail, openScheduleEdit, openScheduleNew, renderScheduleRow, scheduleAction, scheduleBasename, scheduleDeliveryRow, scheduleFrequencyDetail, scheduleHistoryRow, scheduleInput, scheduleLocalDate, scheduleRecentDeliveries, scheduleRow, scheduleSessionTitle, scheduleTargetText, scheduleTimeValue, scheduleWeekdayName, scheduleZone } = __m37;
+const { SCHEDULE_FREQ_LABEL, createScheduleFromDraft, deleteSchedule, fmtScheduleAt, loadSchedule, loadScheduleDetail, openScheduleEdit, openScheduleNew, renderScheduleRow, scheduleAction, scheduleBasename, scheduleDeliveryRow, scheduleFrequencyDetail, scheduleHistoryRow, scheduleInput, scheduleLocalDate, scheduleRecentDeliveries, scheduleRow, scheduleSessionTitle, scheduleTargetText, scheduleTimeValue, scheduleWeekdayName, scheduleZone } = __m38;
 
 function renderSchedule(wrap) {
   const data = state.schedule;
@@ -10068,13 +10937,13 @@ return { renderSchedule, renderScheduleDetail, renderScheduleNew };
 })();
 
 // === src/views/git.js ===
-const __m41 = (() => {
+const __m42 = (() => {
 const { render } = __m0;
 const { state } = __m2;
 const { el } = __m3;
 const { api } = __m6;
 const { headerEl } = __m11;
-const { refreshAll } = __m30;
+const { refreshAll } = __m31;
 
 async function openGit(workspaceId, title) {
   state.view = 'git';
@@ -10167,19 +11036,19 @@ const { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pus
 const { downloadHostFile, openHostPath } = __m20;
 const { loadTermAgents, newTerminal, termAgents, termToken } = __m21;
 const { cancelVoiceInput, primeSpeech, stopSpeak } = __m22;
-const { paintProg } = __m23;
-const { loadStopSummary } = __m24;
-const { createWorkspaceAt, loadRoots, openNewSessionSheet, openStats, reloadApp } = __m26;
-const { loadMessages, onFrame, openSession, refreshAll, subscribeDevice, subscribeSession } = __m30;
-const { renderPair } = __m31;
-const { renderList } = __m33;
-const { renderNewSession } = __m34;
-const { paint, paintSession, renderSession, repaintSessionKeepingScroll } = __m35;
-const { loadFiles, renderFiles } = __m36;
-const { renderSettings, renderSubPage } = __m38;
-const { renderSubagentView } = __m39;
-const { renderSchedule, renderScheduleDetail, renderScheduleNew } = __m40;
-const { openGit, renderGit } = __m41;
+const { paintProg } = __m24;
+const { loadStopSummary } = __m25;
+const { createWorkspaceAt, loadRoots, openNewSessionSheet, openStats, reloadApp } = __m27;
+const { loadMessages, onFrame, openSession, refreshAll, subscribeDevice, subscribeSession } = __m31;
+const { renderPair } = __m32;
+const { renderList } = __m34;
+const { renderNewSession } = __m35;
+const { paint, paintSession, renderSession, repaintSessionKeepingScroll } = __m36;
+const { loadFiles, renderFiles } = __m37;
+const { renderSettings, renderSubPage } = __m39;
+const { renderSubagentView } = __m40;
+const { renderSchedule, renderScheduleDetail, renderScheduleNew } = __m41;
+const { openGit, renderGit } = __m42;
 
 function render() {
   // 离开会话就收掉朗读/录音，别在列表页还有声音

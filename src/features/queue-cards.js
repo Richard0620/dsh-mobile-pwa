@@ -1,10 +1,11 @@
-import { paint, paintSession, refreshAll } from '../core/bus.js';
+import { loadMessages, paint, paintSession, refreshAll } from '../core/bus.js';
 import { state, ui } from '../core/state.js';
 import { el } from '../core/dom.js';
 import { toast } from '../core/toast.js';
 import { saveDraft } from '../core/format.js';
 import { api } from '../core/api.js';
 import { syncBadge } from '../core/badge.js';
+import { acpRespondPermission } from './acp.js';
 
 function queueText(it) {
   const c = (it && it.message && it.message.content) || (it && it.content) || [];
@@ -226,6 +227,18 @@ function renderCard(c) {
 
 async function respondApproval(d, outcome, c) {
   try {
+    if (d.acpTaskId) {
+      const opts = d.acpOptions || [];
+      const wantAllow = outcome !== 'rejected';
+      const picked = opts.find(o => wantAllow
+        ? /allow/i.test(o.kind || o.optionId || o.name || '')
+        : /reject|deny/i.test(o.kind || o.optionId || o.name || '')) || opts[0];
+      await acpRespondPermission(d.acpTaskId, d.acpRequestId, picked ? (picked.optionId || picked.id) : (wantAllow ? 'allow' : 'deny'));
+      await dismissCard(c);
+      state.cards = state.cards.filter(x => x !== c); paint();
+      loadMessages(true);
+      return;
+    }
     await api('/api/mobile/v1/approval/respond', { method:'POST', body: {
       rpcId: d.rpcId || (c && c.data && c.data.rpcId),
       sessionId: d.sessionId || state.sessionId,

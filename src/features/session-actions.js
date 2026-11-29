@@ -11,6 +11,7 @@ import { setNetMode } from '../core/net.js';
 import { openSheet } from '../components/sheet.js';
 import { openInfoBox } from '../components/chrome.js';
 import { openFileDrawer, samePath } from '../components/file-drawer.js';
+import { acpSetModel, acpTaskMeta, buildQuotaCard, isAcpSession, loadQuota } from './acp.js';
 
 function workspaceOf(sessionId) {
   for (const w of state.workspaces) {
@@ -474,7 +475,10 @@ async function reloadApp() {
 
 async function loadModel() {
   try {
-    const r = await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
+    if (isAcpSession(state.sessionId)) loadQuota().catch(() => {});
+    const r = isAcpSession(state.sessionId)
+      ? await acpTaskMeta(state.sessionId)
+      : await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
     state.modelGroups = r.groups || [];
     state.modelMeta = r.current || null;
     let label = null;
@@ -488,9 +492,25 @@ async function loadModel() {
     state.model = label;
     if (ui.modelEl) {
       const b = ui.modelEl.querySelector('b');
-      if (b) b.textContent = String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+      if (b) {
+        b.textContent = isAcpSession(state.sessionId)
+          ? String(label || '模型')
+          : String(label || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+      }
     }
-    if (ui.effortEl) ui.effortEl.textContent = (cur && cur.reasoningEffort) || '推理';
+    if (isAcpSession(state.sessionId)) {
+      state.acpModeOptions = r.modeOptions || [];
+      if (r.modeCurrent !== undefined) state.permCurrent = r.modeCurrent;
+      try { ui.paintPerm?.(); } catch {}
+    }
+    if (ui.effortEl) {
+      if (isAcpSession(state.sessionId)) {
+        ui.effortEl.style.display = 'none';
+      } else {
+        ui.effortEl.style.display = '';
+        ui.effortEl.textContent = (cur && cur.reasoningEffort) || '推理';
+      }
+    }
   } catch {}
 }
 
@@ -500,15 +520,21 @@ function openModelPicker() {
   const groups = state.modelGroups || [];
   if (!groups.length) { toast('这个会话拿不到模型列表'); return; }
   const cur = state.modelMeta || null;
+  const isAcp = isAcpSession(state.sessionId);
+  const sess = isAcp ? (state.acpSessions || []).find(x => x.sessionId === state.sessionId) : null;
+  const isDsh = (sess && sess.acpAgentId === 'dsh') || groups.some(g => (g.models || []).some(m => /^deepseek/i.test(m.name || m.id || '')));
+  const headerNode = isAcp
+    ? buildQuotaCard(isDsh ? 'dsh' : 'agy')
+    : (state.quota && state.quota.deepseek && state.quota.deepseek.ok ? buildQuotaCard('dsh') : null);
   const items = [];
   for (const g of groups) {
     for (const m of (g.models || [])) {
       const isCur = !!(cur && cur.provider === g.id && cur.model === m.id);
-      // 同一模型在两个来源下会重复出现：副标题写清来源，当前项打勾，避免「四个一样的选项」
-      const sub = [g.name || g.id, isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
+      const label = m.name || m.id;
+      const sub = [!isAcp ? (g.name || g.id) : '', isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
         .filter(Boolean).join(' · ');
       items.push({
-        label: m.name || m.id,
+        label,
         sub,
         icon: '◈',
         checked: isCur,
@@ -516,7 +542,7 @@ function openModelPicker() {
       });
     }
   }
-  openSheet(items, `模型 · 当前 ${state.model || '?'}`);
+  openSheet(items, '选择模型', headerNode);
 }
 
 
@@ -533,9 +559,14 @@ function pickEffort(provider, m) {
 
 async function applyModel(provider, model, reasoningEffort) {
   try {
-    await api('/api/mobile/v1/session/select-model', { method:'POST', body: {
-      sessionId: state.sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}),
-    }});
+    if (isAcpSession(state.sessionId)) {
+      const effCfg = state.modelMeta && state.modelMeta.effortConfigId;
+      await acpSetModel(state.sessionId, model, reasoningEffort, effCfg);
+    } else {
+      await api('/api/mobile/v1/session/select-model', { method:'POST', body: {
+        sessionId: state.sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}),
+      }});
+    }
     await loadModel();
     if (state.view === 'session') paintSession();
   } catch (e) { toast('切换模型失败：' + (e.message || e)); }

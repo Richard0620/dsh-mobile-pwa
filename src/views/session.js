@@ -17,6 +17,7 @@ import { renderStopCard, revealStopCard, stopSummaryItem } from '../features/sto
 import { renderSubagentBar, subagentBarItem } from '../features/subagents.js';
 import { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } from '../features/queue-cards.js';
 import { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } from '../features/session-actions.js';
+import { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } from '../features/acp.js';
 import { loadMessages, refreshAll } from '../features/sync.js';
 
 function repaintSessionKeepingScroll() {
@@ -228,6 +229,21 @@ function renderSession(wrap) {
     const s = state.sessStats;
     const c = state.ctxInfo || {};
     metabar.replaceChildren();
+    if (isAcpSession(state.sessionId)) {
+      if (c.used && c.window) {
+        metabar.style.display = '';
+        const pct = Math.round((c.used / c.window) * 100);
+        const tone = pct >= 85 ? 'var(--bad)' : pct >= 65 ? 'var(--warn)' : 'var(--fg)';
+        metabar.append(
+          el('span', { style:`font-weight:600;color:${tone}`, text:`上下文 ${pct}%` }),
+          el('span', { text:`${fmtTok(c.used)}/${fmtTok(c.window)}` }),
+        );
+      } else {
+        metabar.style.display = 'none';
+      }
+      return;
+    }
+    metabar.style.display = '';
     if (!s) { metabar.append(el('span', { text:'用量加载中…' })); return; }
     const tps = s.decodeMs > 0 ? Math.round(s.decodeTokens / (s.decodeMs / 1000)) : 0;
     const ttft = (s.ttftSteps && s.ttftMs) ? (s.ttftMs / s.ttftSteps / 1000) : 0;
@@ -245,6 +261,7 @@ function renderSession(wrap) {
     for (const p of parts) metabar.append(p);
   }
   async function loadSessionStats() {
+    if (isAcpSession(state.sessionId)) return;
     try {
       const r = await api('/api/mobile/v1/session/stats?sessionId=' + encodeURIComponent(state.sessionId));
       const p = r.projections || {};
@@ -649,20 +666,28 @@ function renderSession(wrap) {
     sendBtn.disabled = true;
 
     // 先把还没上传的附件传掉（此时才产生 uploadId，不会过期）
+    const acpAtts = [];
     for (const a of atts) {
+      if (a.acpAtt) { acpAtts.push(a.acpAtt); continue; }
       if (a.uploadId || a.path || !a.file) continue;
       a.uploading = true;
       if (sameSession()) renderAttach();
       try {
-        const up = await uploadFile(a.file, (i, n) => {
-          if (state.sessionId !== sid) return;
-          a.progress = i / n;
-          try { updateAttachProgress(a); } catch {}
-        });
-        const isImg = (a.mediaType || '').startsWith('image/');
-        a.uploadId = isImg ? up.uploadId : null;
-        a.path = isImg ? null : up.path;
-        a.file = null;
+        if (isAcpSession(sid)) {
+          a.acpAtt = await acpUploadAttachment(sid, a.file);
+          acpAtts.push(a.acpAtt);
+          a.file = null;
+        } else {
+          const up = await uploadFile(a.file, (i, n) => {
+            if (state.sessionId !== sid) return;
+            a.progress = i / n;
+            try { updateAttachProgress(a); } catch {}
+          });
+          const isImg = (a.mediaType || '').startsWith('image/');
+          a.uploadId = isImg ? up.uploadId : null;
+          a.path = isImg ? null : up.path;
+          a.file = null;
+        }
       } catch (e) {
         a.uploading = false; state.sending = false;
         if (sameSession()) { renderAttach(); toast('附件上传失败：' + (e.message || e)); }
@@ -693,9 +718,13 @@ function renderSession(wrap) {
     saveDraft(sid, '');
 
     try {
-      await api('/api/mobile/v1/session/send', { method:'POST', body: {
-        sessionId: sid, content: blocks, clientMessageId: uuid(),
-      }});
+      if (isAcpSession(sid)) {
+        await acpSend(sid, fullText, acpAtts);
+      } else {
+        await api('/api/mobile/v1/session/send', { method:'POST', body: {
+          sessionId: sid, content: blocks, clientMessageId: uuid(),
+        }});
+      }
       if (sameSession()) {
         markBusy(true);
         await loadMessages(false, sid);
@@ -769,12 +798,15 @@ function renderSession(wrap) {
   const wsSel = workspaceOf(state.sessionId);
   const wsName = (wsSel && (wsSel.title || wsSel.path)) ||
     (state.sessionCwd ? String(state.sessionCwd).split(/[\\/]/).filter(Boolean).pop() : '工作区');
-  const modelShort = String(state.model || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
+  const modelShort = isAcpSession(state.sessionId)
+    ? String(state.model || '模型')
+    : String(state.model || '模型').split(' · ')[0].replace(/^DeepSeek[- ]?/i, '');
   const effortNow = (state.modelMeta && state.modelMeta.reasoningEffort) || '推理';
   const modelRow = el('button', { class:'chip2', onclick: () => openModelPicker() },
     el('span', { class:'ci', html:NAV_ICONS.model }), el('b', { text: modelShort }));
   const effortRow = el('button', { class:'chip2', onclick: () => openModelPicker() },
     el('b', { text: effortNow }));
+  if (isAcpSession(state.sessionId)) effortRow.style.display = 'none';
 
 
   // 中断运行：正在跑的时候才出现
@@ -788,15 +820,23 @@ function renderSession(wrap) {
     const map = {
       'workspace-write': { icon:'🛡', short:'写入', label:'工作区写入', desc:'可写工作区和临时目录；越权操作需要审批' },
       'danger-full-access': { icon:'🔓', short:'全权', label:'完全访问', desc:'不再逐次审批，可直接读写任意路径（危险）' },
-      'auto': { icon:'🤖', short:'自动', label:'自动审查', desc:'由 Auto review 按每次工具调用决定' },
+      'auto': { icon:'🔓', short:'自动', label:'自动模式', desc:'改文件与安全命令自动通过，高危或不可逆操作才询问' },
+      'default': { icon:'🛡', short:'默认', label:'默认询问', desc:'改文件与跑命令都要你逐次确认（最稳）' },
+      'accept-edits': { icon:'✎', short:'改写', label:'自动改写', desc:'改工作区文件自动通过，跑终端命令仍需确认' },
+      'plan': { icon:'ⓘ', short:'规划', label:'仅规划', desc:'只做分析与规划，不直接改文件或执行修改' },
       'custom': { icon:'🛡', short:'自定义', label:'自定义', desc:'当前沙箱/审批组合不在预设表里' },
     };
     return map[name] || { icon:'🛡', short:name ? String(name).slice(0, 4) : '权限', label:name || '未知', desc:'' };
   };
   const permBtn = el('button', { type:'button', class:'chip2 permchip', title:'调整会话权限', onclick: () => openPermissionPicker() });
   function paintPerm() {
+    if (isAcpSession(state.sessionId)) {
+      const hasModes = Array.isArray(state.acpModeOptions) && state.acpModeOptions.length > 0;
+      permBtn.style.display = hasModes ? '' : 'none';
+      if (!hasModes) return;
+    }
     const m = permMeta(state.permCurrent);
-    const danger = state.permCurrent === 'danger-full-access';
+    const danger = state.permCurrent === 'danger-full-access' || state.permCurrent === 'auto';
     const icon = danger ? NAV_ICONS.unlock : NAV_ICONS.shield;
     permBtn.innerHTML = `<span class="ci">${icon}</span><b>${m.short}</b>`;
     permBtn.title = '会话权限：' + m.label;
@@ -840,6 +880,29 @@ function renderSession(wrap) {
   }
   function openPermissionPicker() {
     const cur = state.permCurrent || '';
+    if (isAcpSession(state.sessionId)) {
+      const modes = state.acpModeOptions || [];
+      if (!modes.length) { toast('当前会话不支持切换权限模式'); return; }
+      openSheet(modes.map(o => {
+        const meta = permMeta(o.value);
+        const title = meta.label !== '未知' ? meta.label : o.name;
+        return {
+          label: title,
+          sub: meta.desc || o.description || '',
+          icon: meta.icon,
+          checked: cur === o.value,
+          run: async () => {
+            try {
+              await acpSetMode(state.sessionId, o.value);
+              state.permCurrent = o.value;
+              paintPerm();
+              toast('已切换到：' + title);
+            } catch (e) { toast('切换模式失败：' + (e.message || e)); }
+          },
+        };
+      }), '会话权限 · ' + (permMeta(cur).label || cur || '默认'));
+      return;
+    }
     const opts = [
       { value:'workspace-write', icon:'🛡', label:'工作区写入', desc:'可写工作区和临时目录；越权操作需要审批' },
       { value:'danger-full-access', icon:'🔓', label:'完全访问', desc:'不再逐次审批，可直接读写任意路径（危险）' },
@@ -904,7 +967,8 @@ function renderSession(wrap) {
   resetUi({ sessionId: state.sessionId, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
-    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+  if (isAcpSession(state.sessionId)) paintMeta();
 
   // 首次绘制必须等 wrap 挂进 #root 之后：render() 在 renderSession 返回后才 append，
   // 而 paintSession 对未连接的 body 会直接 return。以前返回子代理只读页时这里画不出来，

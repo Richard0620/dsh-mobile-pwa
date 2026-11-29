@@ -6,9 +6,13 @@ import { api } from '../core/api.js';
 import { openSheet, sheetIconSVG } from '../components/sheet.js';
 import { heroBackHeader } from '../components/chrome.js';
 import { createWorkspaceAt, openWorkspacePicker } from '../features/session-actions.js';
+import { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, buildQuotaCard, createAcpTask, formatQuotaSub, loadQuota } from '../features/acp.js';
 import { openSession, refreshAll } from '../features/sync.js';
 
 function renderNewSession(wrap) {
+  if (acpToken() && Date.now() - (state.quotaAt || 0) > 60000) {
+    loadQuota().catch(() => {});
+  }
   const back = el('button', { class:'ico', html:sheetIconSVG('chevronLeft'), title:'返回', 'aria-label':'返回',
     onclick: () => { state.view = 'list'; render(); } });
   wrap.append(heroBackHeader('新会话', '写完直接发第一条', back));
@@ -49,6 +53,47 @@ function renderNewSession(wrap) {
     el('span', { class:'ci', html:sheetIconSVG('git') }),
     el('b', { text: state.newIsolate ? '隔离工作树' : '共享工作区' }));
 
+  // 第二步：选模型（合并 DSH 原生与 Antigravity / DSH ACP；支持 Level 时两步选完并合并标注在芯片上）
+  const curChoice = state.newModelChoice || { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' };
+  const isNative = !curChoice.agentId || curChoice.agentId === 'native';
+  const pickNewLevel = (m) => {
+    openSheet(ACP_THOUGHT_LEVELS.map(lv => ({
+      label: lv.label,
+      icon: '·',
+      checked: curChoice.modelId === m.id && (curChoice.effort || 'high') === lv.id,
+      run: () => {
+        state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: lv.id, label: `${m.label} · ${lv.label}` };
+        render();
+      },
+    })), `思考强度 · ${m.label}`);
+  };
+  const modelChip = el('button', { class:'chip2' + (!isNative ? ' on' : ''), title:'选择对话模型', onclick: () => {
+    const openDeepSeekModels = () => openSheet([
+      { label:'DSH 原生', sub:'桌面宿主会话', icon:'⌘', checked: isNative,
+        run: () => { state.newModelChoice = { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' }; render(); } },
+      { label:'DSH (ACP)', sub:'跨模型协作会话', icon:'⌘', checked: curChoice.agentId === 'dsh',
+        run: () => { state.newModelChoice = { agentId: 'dsh', modelId: '', effort: '', label: 'DSH (ACP)' }; render(); } },
+    ], 'DeepSeek', buildQuotaCard('dsh'));
+    const openAgyModels = () => openSheet(ACP_PRESET_MODELS.filter(m => m.agentId === 'agy').map(m => ({
+      label: m.label,
+      icon: '◈',
+      checked: curChoice.agentId === 'agy' && curChoice.modelId === m.id,
+      run: () => {
+        if (!m.hasLevels) {
+          state.newModelChoice = { agentId: m.agentId, modelId: m.id, effort: '', label: m.label };
+          render();
+          return;
+        }
+        pickNewLevel(m);
+      },
+    })), 'Gemini / Antigravity', buildQuotaCard('agy'));
+    openSheet([
+      { label:'DeepSeek (DSH)', sub: formatQuotaSub('dsh'), icon:'⌘', checked: isNative || curChoice.agentId === 'dsh', run: openDeepSeekModels },
+      { label:'Gemini / Antigravity', sub: formatQuotaSub('agy'), icon:'◈', checked: curChoice.agentId === 'agy', run: openAgyModels },
+    ], '选择厂商');
+  }}, el('span', { class:'ci', html: sheetIconSVG(curChoice.agentId === 'agy' ? 'spark' : 'term') }),
+    el('b', { text: curChoice.label || 'DSH 原生' }));
+
   const sendBtn = el('button', { class:'send', text:'↑', title:'创建会话并发送', disabled: true,
     onclick: () => submit() });
 
@@ -58,6 +103,24 @@ function renderNewSession(wrap) {
     if (sendBtn.disabled) return;
     sendBtn.disabled = true;
     try {
+      const choice = state.newModelChoice || { agentId: 'native', modelId: '' };
+      if (choice.agentId === 'agy' || choice.agentId === 'dsh') {
+        if (!acpToken()) {
+          toast('请先在「多模型」Tab 填写 WebAgent Token');
+          sendBtn.disabled = false;
+          return;
+        }
+        const created = await createAcpTask(choice.agentId, (ws && ws.path) || 'D:/Vibe');
+        if (choice.modelId || choice.effort) {
+          try { await acpSetModel(created.sessionId, choice.modelId, choice.effort); } catch {}
+        }
+        state.newDraft = '';
+        openSession(created);
+        await new Promise(res => setTimeout(res, 80));
+        if (ui.ta && ui.send) { ui.ta.textContent = text; ui.syncInputButtons?.(); await ui.send(); }
+        else toast('已建多模型会话，但没能自动发出第一条，请手动粘贴');
+        return;
+      }
       const body = {};
       if (state.newWs) body.workspaceId = state.newWs;
       if (state.newIsolate) body.isolate = true;
@@ -79,7 +142,7 @@ function renderNewSession(wrap) {
   wrap.append(el('div', { class:'newpage' },
     el('div', { class:'newbox' },
       ta,
-      el('div', { class:'newchips' }, wsChip, isoChip, el('span', { style:'flex:1' }), sendBtn),
+      el('div', { class:'newchips' }, wsChip, modelChip, isNative ? isoChip : null, el('span', { style:'flex:1' }), sendBtn),
       el('div', { class:'newhint', text: state.newIsolate
         ? '会在独立工作树里开会话，改完再合并；适合实验性改动'
         : '直接在当前工作区里开会话；⌘/Ctrl + Enter 也能发' }))));
