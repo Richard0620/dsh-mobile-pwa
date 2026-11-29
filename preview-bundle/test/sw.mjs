@@ -268,6 +268,20 @@ check('预览前缀的请求从不写缓存（caches 里没有预览 URL）', ()
   assert.equal(cacheWrites.filter((entry) => entry.url.includes('/api/mobile/v1/preview')).length, 0)
 })
 
+// 7b) 端口枚举也在预览前缀下：同样补头，不缓存（UI 的地址列表请求就靠这条）
+{
+  await dispatchMessage({ type: 'preview-credentials', instanceId: 'iid-3', token: 'tok-3' })
+  const request = new Request('https://dsh.example/api/mobile/v1/preview/ports?all=1')
+  const { responded } = dispatchFetch(request)
+  await responded
+  const call = fetchCalls.at(-1)
+  check('/api/mobile/v1/preview/ports 走预览前缀：补头且不写缓存', () => {
+    assert.equal(call.headers['x-dsh-instance'], 'iid-3')
+    assert.equal(call.headers['authorization'], 'Bearer tok-3')
+    assert.equal(cacheWrites.filter((entry) => entry.url.includes('/preview/ports')).length, 0)
+  })
+}
+
 // 8) 前缀边界：不能误伤 /api/mobile/v1/previewx 和 preview-ticket
 for (const [label, url] of [
   ['/api/mobile/v1/previewx', 'https://dsh.example/api/mobile/v1/previewx'],

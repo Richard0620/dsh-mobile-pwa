@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Mobile port preview",
-    "description": "Host-side loopback proxy for the DSH Mobile PWA: opens a dev server on 127.0.0.1:<port> in a same-origin iframe through a 60-second, port-bound ticket. Requires the Service Worker to add x-dsh-instance."
+    "description": "Host-side loopback proxy for the DSH Mobile PWA: opens a dev server on 127.0.0.1:<port> in a same-origin iframe through a 60-second, port-bound ticket, and lists which local ports are currently serving HTTP. Requires the Service Worker to add x-dsh-instance."
   }
 }

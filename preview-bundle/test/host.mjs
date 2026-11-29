@@ -18,7 +18,7 @@ import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
-import { apply } from '../index.js'
+import { apply, extractTitle, parseLsofOutput, parseNetstatOutput, parseSsOutput, parseTasklistOutput } from '../index.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PKG = JSON.parse(await readFile(path.join(HERE, '..', 'package.json'), 'utf8'))
@@ -342,6 +342,7 @@ check('health 200 且不需要 ticket', () => {
   assert.equal(payload.ticketTtlSec, 60)
   assert.equal(payload.ticketReuseLimit, 500)
   assert.equal(payload.requireCredential, true)
+  assert.ok(payload.routes.includes('/api/mobile/v1/preview/ports'), 'health 应列出 ports 路由')
   assert.ok(payload.blockedPorts.includes(6379), '黑名单应含 6379')
   assert.ok(payload.blockedPorts.includes(A.host.port), '黑名单应含 DSH 自己的 web 端口')
 })
@@ -604,6 +605,234 @@ check('不带凭据也能发 ticket（仅当显式关掉校验）', () => {
   assert.equal(json(noAuthRes).ok, true)
 })
 await E.host.close()
+
+/* ── 场景 F：端口枚举（win32 假命令 + 真实 HTTP 探测） ───────────── */
+console.log('\n# F. GET /preview/ports（win32 假 netstat/tasklist + 真实探测）')
+
+const titledServer = http.createServer((req, res) => {
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end()
+    return
+  }
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+  res.end('<!doctype html><html><head><title>Vite + React</title></head><body>hi</body></html>')
+})
+const titledPort = await listen(titledServer)
+const hangServer = http.createServer(() => { /* 故意不回包：验证探测超时 = 不通 */ })
+const hangPort = await listen(hangServer)
+
+const fakeNetstat = [
+  '  TCP    0.0.0.0:445            0.0.0.0:0              LISTENING       4',
+  '  TCP    127.0.0.1:6379         0.0.0.0:0              LISTENING       999',
+  '  TCP    127.0.0.1:7897         0.0.0.0:0              LISTENING       777',
+  '  TCP    127.0.0.1:8000         0.0.0.0:0              LISTENING       1234',
+  '  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       1235',
+  `  TCP    127.0.0.1:${titledPort}         0.0.0.0:0              LISTENING       2001`,
+  `  TCP    [::1]:${titledPort}             [::]:0                 LISTENING       2001`,
+  `  TCP    127.0.0.1:${hangPort}         0.0.0.0:0              LISTENING       2002`,
+  '  UDP    0.0.0.0:500             *:*                                    1234',
+].join('\r\n')
+
+const fakeTasklist = [
+  '"System","4","Services","0","1,234 K"',
+  '"redis-server.exe","999","Console","1","1,234 K"',
+  '"node.exe","777","Console","1","1,234 K"',
+  '"node.exe","1234","Console","1","1,234 K"',
+  '"node.exe","1235","Console","1","1,234 K"',
+  '"node.exe","2001","Console","1","1,234 K"',
+  '"python.exe","2002","Console","1","1,234 K"',
+].join('\r\n')
+
+const scanCounter = { netstat: 0, tasklist: 0 }
+const fakeExec = (file, args, options, callback) => {
+  const name = String(file).toLowerCase()
+  setImmediate(() => {
+    if (name.includes('netstat')) {
+      scanCounter.netstat += 1
+      callback(null, fakeNetstat, '')
+      return
+    }
+    if (name.includes('tasklist')) {
+      scanCounter.tasklist += 1
+      callback(null, fakeTasklist, '')
+      return
+    }
+    callback(Object.assign(new Error(`spawn ${file} ENOENT`), { code: 'ENOENT' }))
+  })
+  return { kill() {} }
+}
+
+const F = await bootGateway(upPort, {
+  platform: 'win32',
+  execFile: fakeExec,
+  probeTimeoutMs: 150,
+  portsCacheTtlMs: 3000,
+})
+
+async function getPorts(host, query = '', { token = 'good-token', auth = true } = {}) {
+  return request(`${host.base}/api/mobile/v1/preview/ports${query}`, {
+    headers: auth ? { authorization: `Bearer ${token}` } : {},
+  })
+}
+
+const portsNoAuth = await getPorts(F.host, '', { auth: false })
+check('端口枚举与发券同级：无凭据 → 401', () => {
+  assert.equal(portsNoAuth.status, 401)
+  assert.equal(json(portsNoAuth).error.code, 'unauthorized')
+})
+
+const portsRes = await getPorts(F.host)
+const portsPayload = json(portsRes)
+check('默认只回 HTTP 可打开的端口，带 pid/进程名/title，且 v4+v6 同端口只留一条', () => {
+  assert.equal(portsRes.status, 200)
+  assert.equal(portsPayload.ok, true)
+  assert.ok(typeof portsPayload.scannedAt === 'number')
+  assert.equal(portsPayload.enumError, undefined)
+  assert.deepEqual(portsPayload.ports.map((p) => p.port), [titledPort])
+  const only = portsPayload.ports[0]
+  assert.equal(only.ok, true)
+  assert.equal(only.pid, 2001)
+  assert.equal(only.process, 'node.exe')
+  assert.equal(only.title, 'Vite + React')
+  assert.equal(only.status, 200)
+})
+
+check('默认过滤：445(<1024)、6379(黑名单)、DSH 自己端口、7897/8000/5173(不通)、不回包端口都不出现', () => {
+  const ports = portsPayload.ports.map((p) => p.port)
+  for (const port of [445, 6379, 7897, 8000, 5173, hangPort, F.host.port, upPort]) {
+    assert.ok(!ports.includes(port), `不该出现 ${port}`)
+  }
+})
+
+const portsAllRes = await getPorts(F.host, '?all=1')
+const portsAll = json(portsAllRes)
+check('?all=1：黑名单带 reason=blacklist，探测不通带 probe-failed，445 仍排除', () => {
+  const byPort = new Map(portsAll.ports.map((p) => [p.port, p]))
+  assert.equal(byPort.get(6379).ok, false)
+  assert.equal(byPort.get(6379).reason, 'blacklist')
+  for (const port of [7897, 8000, 5173, hangPort]) {
+    assert.equal(byPort.get(port).ok, false, `${port} 应 ok:false`)
+    assert.equal(byPort.get(port).reason, 'probe-failed', `${port} 的 reason 应为 probe-failed`)
+  }
+  assert.equal(byPort.get(titledPort).ok, true)
+  assert.equal(byPort.get(titledPort).reason, undefined)
+  assert.ok(!byPort.has(445), '445 小于 1024，任何模式都不出现')
+})
+
+check('排序：常见 dev 端口优先（5173 在 8000 前），其余按端口号升序', () => {
+  const ports = portsAll.ports.map((p) => p.port)
+  assert.deepEqual(ports.slice(0, 2), [5173, 8000])
+  const rest = ports.slice(2)
+  assert.deepEqual(rest, [...rest].sort((a, b) => a - b))
+})
+
+check('缓存：3s 内第二次调用不重跑枚举，cached: true', () => {
+  const cached = json(portsAllRes)
+  assert.equal(scanCounter.netstat, 1)
+  assert.equal(cached.cached, true)
+})
+
+const refreshRes = await getPorts(F.host, '?refresh=1')
+check('?refresh=1 跳过缓存：重新枚举（netstat/tasklist 各多跑一次）', () => {
+  assert.equal(scanCounter.netstat, 2)
+  assert.equal(scanCounter.tasklist, 2)
+  assert.equal(json(refreshRes).cached, false)
+})
+
+await F.host.close()
+await new Promise((resolve) => titledServer.close(resolve))
+hangServer.closeAllConnections?.()
+await new Promise((resolve) => hangServer.close(resolve))
+
+/* ── 场景 G：枚举失败 vs 没有服务 ────────────────────────────────── */
+console.log('\n# G. 枚举失败：命令不存在 / 超时 → enumError，不抛不 5xx')
+
+const failingExec = (file, args, options, callback) => {
+  setImmediate(() => callback(Object.assign(new Error(`spawn ${file} ENOENT`), { code: 'ENOENT' })))
+  return { kill() {} }
+}
+const G1 = await bootGateway(upPort, { platform: 'win32', execFile: failingExec, probeTimeoutMs: 100 })
+const g1 = await getPorts(G1.host)
+check('命令不存在 → 200 + ports: [] + enumError（不抛、不 5xx）', () => {
+  assert.equal(g1.status, 200)
+  const payload = json(g1)
+  assert.equal(payload.ok, true)
+  assert.deepEqual(payload.ports, [])
+  assert.match(payload.enumError, /netstat/)
+})
+await G1.host.close()
+
+const hangingExec = () => ({ kill() {} }) // 永不回调
+const G2 = await bootGateway(upPort, {
+  platform: 'linux',
+  execFile: hangingExec,
+  scanTimeoutMs: 120,
+  probeTimeoutMs: 100,
+})
+const g2 = await getPorts(G2.host)
+check('命令超时 → 200 + ports: [] + enumError（lsof/ss 共享 3s 总预算，测试里 120ms）', () => {
+  assert.equal(g2.status, 200)
+  const payload = json(g2)
+  assert.equal(payload.ok, true)
+  assert.deepEqual(payload.ports, [])
+  assert.match(payload.enumError, /lsof|ss/)
+})
+await G2.host.close()
+
+/* ── 场景 H：三个平台的解析器（纯函数，直接喂样例输出） ──────────── */
+console.log('\n# H. 跨平台解析：netstat / tasklist / lsof / ss / <title>')
+
+check('macOS lsof：IPv4、IPv6、通配、非 LISTEN 行', () => {
+  const rows = parseLsofOutput([
+    'node    1234 richard   23u  IPv4 0x1234  0t0  TCP 127.0.0.1:3000 (LISTEN)',
+    'node    1234 richard   24u  IPv6 0x1235  0t0  TCP [::1]:3000 (LISTEN)',
+    'python3 5678 richard    3u  IPv4 0x1236  0t0  TCP *:8000 (LISTEN)',
+    'sshd       1 root       3u  IPv4 0x1237  0t0  TCP 0.0.0.0:22 (LISTEN)',
+    'node    1234 richard   25u  IPv4 0x1238  0t0  TCP 127.0.0.1:3000->1.2.3.4:5555 (ESTABLISHED)',
+  ].join('\n'))
+  assert.deepEqual(rows, [
+    { host: '127.0.0.1', port: 3000, pid: 1234, process: 'node' },
+    { host: '::1', port: 3000, pid: 1234, process: 'node' },
+    { host: '0.0.0.0', port: 8000, pid: 5678, process: 'python3' },
+    { host: '0.0.0.0', port: 22, pid: 1, process: 'sshd' },
+  ])
+})
+
+check('Linux ss -ltnp：地址列、users:(("name",pid=…))、无进程信息', () => {
+  const rows = parseSsOutput([
+    'State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process',
+    'LISTEN 0      511    127.0.0.1:3000      0.0.0.0:*      users:(("node",pid=1234,fd=20))',
+    'LISTEN 0      511    [::1]:3000          [::]:*         users:(("node",pid=1234,fd=21))',
+    'LISTEN 0      128    *:8000              *:*            users:(("python3",pid=5678,fd=4))',
+    'LISTEN 0      128    0.0.0.0:9000        0.0.0.0:*      ',
+  ].join('\n'))
+  assert.equal(rows.length, 4)
+  assert.deepEqual(rows[0], { host: '127.0.0.1', port: 3000, pid: 1234, process: 'node' })
+  assert.deepEqual(rows[2], { host: '0.0.0.0', port: 8000, pid: 5678, process: 'python3' })
+  assert.equal(rows[3].pid, null)
+  assert.equal(rows[3].process, '')
+})
+
+check('Windows netstat/tasklist：只认 TCP LISTENING、进程名按 PID 补上', () => {
+  const rows = parseNetstatOutput([
+    '  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       1235',
+    '  TCP    [::1]:5173             [::]:0                 LISTENING       1235',
+    '  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       4',
+    '  UDP    0.0.0.0:500            *:*                                    1234',
+    '  TCP    127.0.0.1:6000         127.0.0.1:5555         ESTABLISHED     1234',
+  ].join('\r\n'))
+  assert.equal(rows.length, 3)
+  assert.deepEqual(rows[0], { host: '127.0.0.1', port: 5173, pid: 1235, process: '' })
+  assert.deepEqual(rows[1], { host: '::1', port: 5173, pid: 1235, process: '' })
+  const names = parseTasklistOutput('"node.exe","1235","Console","1","1,234 K"\r\n')
+  assert.equal(names.get(1235), 'node.exe')
+})
+
+check('extractTitle：实体解码、空白折叠、没有 title 回空串', () => {
+  assert.equal(extractTitle('<html><head><title> Vite &amp; React  </title></head></html>'), 'Vite & React')
+  assert.equal(extractTitle('<html><head></head></html>'), '')
+})
 
 /* ── 收尾 ───────────────────────────────────────────────────────── */
 await A.host.close()

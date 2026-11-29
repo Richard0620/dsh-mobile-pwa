@@ -22,9 +22,28 @@
  * | `/api/mobile/v1/preview-ticket` | exact | POST | 发 ticket；body `{port}` |
  * | `/api/mobile/v1/preview` | prefix | GET/HEAD | 反代；`/preview/<ticket>/<path...>` |
  * | `/api/mobile/v1/preview/health` | （前缀内） | GET/HEAD | 自检，不要 ticket |
+ * | `/api/mobile/v1/preview/ports` | （前缀内） | GET/HEAD | 枚举本机在监听、能 HTTP 打开的端口 |
  *
- * 自检是前缀路由内的一个特判（`/preview/health` 不会和 ticket 混淆，因为 ticket 是
- * `randomUUID()` 生成的，不可能等于 `health`）。
+ * 自检与端口枚举都是前缀路由内的特判（`/preview/health`、`/preview/ports` 不会和 ticket
+ * 混淆，因为 ticket 是 `randomUUID()` 生成的）。`ports` 与发 ticket 同级：同一份凭据校验，
+ * 失败同样 fail closed。
+ *
+ * ## 端口枚举（GET /preview/ports）
+ *
+ * 目标：用户不用手输端口，打开配置页就列出「电脑上已经起的服务」。
+ *
+ * - 跨平台：win32 用 `netstat -ano`（LISTENING）+ `tasklist /FO CSV /NH` 补进程名；
+ *   darwin/linux 用 `lsof -nP -iTCP -sTCP:LISTEN`，失败退 `ss -ltnp`。所有命令共享
+ *   `scanTimeoutMs`（默认 3s）总预算；枚举失败返回 `{ok:true, ports:[], enumError}`，
+ *   **不抛也不 5xx**——前端要能区分「没有服务」和「枚举失败」。
+ * - 过滤（顺序）：只留 `127.0.0.1 / 0.0.0.0 / ::1 / ::` → 丢掉 `<1024` → 丢掉黑名单
+ *   （与发券/反代共用 `blockedPorts()`，含 `ctx.webServer.port`）→ 同端口 v4/v6 去重。
+ * - 探测：HEAD `/`（1.5s、不跟随重定向、非 2xx/3xx 视为不通），通了再 GET 读前 4KB
+ *   抓 `<title>`（拿不到就空串）。默认只回 `ok:true`；`?all=1` 回全部候选并带
+ *   `reason: 'blacklist' | 'probe-failed'`（调试用，**不探测**黑名单端口）。
+ * - 排序：常见 dev 端口（3000/3001/4173/5000/5173/8000/8080/8888）按表内顺序优先，
+ *   其余按端口号升序。
+ * - 缓存：3s（`?refresh=1` 跳过）；并发的请求共用同一次扫描；探测并发上限 8。
  *
  * ## ticket 语义：一次性 → 「60s 内可复用 N 次」
  *
@@ -48,9 +67,10 @@
  * - 发 ticket 默认要求设备凭据（`requireCredential: true`）：拿客户端带来的
  *   `x-dsh-device-credential` / `Authorization: Bearer` 向本机回环
  *   `GET /api/mobile/v1/sessions` 问一次（30s 缓存），200/403/401 分别对应
- *   放行/无权限/无效。**中转不校验凭据**（见 REPORT E3），所以这一道是必要的：
- *   否则任何知道实例号的人都能通过中转把本机任意非黑名单端口打开。
- *   宿主没装移动插件（oracle 不可达）时**fail closed**（503），不会静默放开。
+ *   放行/无权限/无效。**端口枚举走同一道闸门**。**中转不校验凭据**（见 REPORT E3），
+ *   所以这一道是必要的：否则任何知道实例号的人都能通过中转把本机任意非黑名单端口打开、
+ *   或看到本机在跑什么。宿主没装移动插件（oracle 不可达）时**fail closed**（503），
+ *   不会静默放开。
  *
  * ## 响应改写
  *
@@ -74,6 +94,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { execFile as nodeExecFile } from 'node:child_process'
 import http from 'node:http'
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib'
 
@@ -89,11 +110,12 @@ export const name = 'dsh-mobile-port-preview'
 export const inject = ['webServer']
 
 /** 与 package.json 的 version 保持一致（test/host.mjs 会断言两者相等）。 */
-const VERSION = '0.1.0'
+const VERSION = '0.2.0'
 
 const PREFIX = '/api/mobile/v1/preview'
 const TICKET_PATH = `${PREFIX}-ticket`
 const HEALTH_PATH = `${PREFIX}/health`
+const PORTS_PATH = `${PREFIX}/ports`
 
 const DEFAULTS = {
   /** 发 ticket 前是否要求设备凭据（见文件头「安全边界」）。 */
@@ -116,6 +138,20 @@ const DEFAULTS = {
   authOraclePath: '/api/mobile/v1/sessions',
   /** 追加黑名单（与内置名单取并集）。 */
   extraBlockedPorts: [],
+
+  /* ---- 端口枚举（GET /api/mobile/v1/preview/ports） ---- */
+  /** 用哪个平台的枚举策略；默认 process.platform。测试可覆盖。 */
+  platform: process.platform,
+  /** 跑外部命令的函数；默认 node:child_process.execFile。测试可注入。 */
+  execFile: nodeExecFile,
+  /** 一次枚举（netstat/lsof + tasklist 全部命令）的总超时。 */
+  scanTimeoutMs: 3_000,
+  /** 单个端口的 HEAD / GET 探测超时。 */
+  probeTimeoutMs: 1_500,
+  /** 端口列表缓存多久（?refresh=1 跳过）。 */
+  portsCacheTtlMs: 3_000,
+  /** 同时探测的端口数上限。 */
+  probeConcurrency: 8,
 }
 
 /**
@@ -182,6 +218,196 @@ function isDialFailure(error) {
   const code = error && error.code
   return code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH'
     || code === 'EADDRNOTAVAIL' || code === 'EAFNOSUPPORT' || code === 'ENOTFOUND'
+}
+
+/* ----------------------------------------------------- 端口枚举（跨平台） */
+
+/**
+ * 允许出现在候选里的监听地址：本机回环 + 通配。
+ * 别的地址（局域网 IP、域名）一律丢掉——预览只承诺「电脑自己」。
+ */
+const ALLOWED_LISTEN_HOSTS = new Set(['127.0.0.1', '0.0.0.0', '::1', '::'])
+
+/** 常见 dev 端口：列表越靠前越优先，其余按端口号升序。 */
+const COMMON_PORTS = [3000, 3001, 4173, 5000, 5173, 8000, 8080, 8888]
+
+/** 统一监听地址写法：去 zone、`*`→0.0.0.0、IPv4-mapped→127.0.0.1。 */
+function normalizeListenHost(host) {
+  let value = String(host || '').trim().toLowerCase()
+  const zone = value.indexOf('%')
+  if (zone !== -1) value = value.slice(0, zone)
+  if (value === '*' || value === '') return '0.0.0.0'
+  if (value === '::ffff:127.0.0.1') return '127.0.0.1'
+  return value
+}
+
+/** `127.0.0.1:8000` / `[::1]:8000` / `*:8000` / `[::]:8000` → {host, port}。 */
+function splitListenAddress(text) {
+  const value = String(text || '').trim()
+  if (!value) return null
+  const bracketed = /^\[([^\]]+)\]:(\d+)$/.exec(value)
+  if (bracketed) return { host: normalizeListenHost(bracketed[1]), port: Number(bracketed[2]) }
+  const wildcard = /^\*:(\d+)$/.exec(value)
+  if (wildcard) return { host: '0.0.0.0', port: Number(wildcard[1]) }
+  const plain = /^([^:]+):(\d+)$/.exec(value)
+  if (plain) return { host: normalizeListenHost(plain[1]), port: Number(plain[2]) }
+  // 兜底：不带方括号的 IPv6 / 其它写法，按最后一个冒号切。
+  const at = value.lastIndexOf(':')
+  if (at === -1) return null
+  const port = Number(value.slice(at + 1))
+  if (!Number.isInteger(port)) return null
+  return { host: normalizeListenHost(value.slice(0, at).replace(/^\[|\]$/g, '')), port }
+}
+
+/**
+ * Windows `netstat -ano`：只认 TCP + LISTENING 行。
+ * 形如 `TCP    127.0.0.1:8000    0.0.0.0:0    LISTENING    1234`
+ * 这里拿不到进程名（PID 交给 tasklist 补）。
+ */
+export function parseNetstatOutput(stdout) {
+  const rows = []
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const text = line.trim()
+    if (!text) continue
+    const fields = text.split(/\s+/)
+    if (fields.length < 4 || !/^TCP$/i.test(fields[0])) continue
+    if (!fields.some((field) => /^LISTENING$/i.test(field))) continue
+    const local = splitListenAddress(fields[1])
+    if (local === null) continue
+    const pid = Number(fields[fields.length - 1])
+    rows.push({ host: local.host, port: local.port, pid: Number.isInteger(pid) ? pid : null, process: '' })
+  }
+  return rows
+}
+
+/** Windows `tasklist /FO CSV /NH`：`"node.exe","1234",...` → Map(pid → 进程名)。 */
+export function parseTasklistOutput(stdout) {
+  const names = new Map()
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const match = /^"([^"]*)","(\d+)"/.exec(line.trim())
+    if (match === null) continue
+    names.set(Number(match[2]), match[1])
+  }
+  return names
+}
+
+/** Windows PowerShell 兜底：`Get-Process | ForEach-Object { "$($_.Id),$($_.ProcessName)" }` → Map(pid → 进程名)。 */
+export function parsePowerShellProcessOutput(stdout) {
+  const names = new Map()
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const match = /^(\d+),(.+)$/.exec(line.trim())
+    if (match === null) continue
+    names.set(Number(match[1]), match[2].trim())
+  }
+  return names
+}
+
+/** macOS `lsof -nP -iTCP -sTCP:LISTEN`：`node 1234 user 23u IPv4 ... TCP 127.0.0.1:3000 (LISTEN)`。 */
+export function parseLsofOutput(stdout) {
+  const rows = []
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const text = line.trim()
+    if (!text.endsWith('(LISTEN)')) continue
+    const fields = text.split(/\s+/)
+    if (fields.length < 3) continue
+    const local = splitListenAddress(fields[fields.length - 2])
+    if (local === null) continue
+    const pid = Number(fields[1])
+    rows.push({ host: local.host, port: local.port, pid: Number.isInteger(pid) ? pid : null, process: fields[0] })
+  }
+  return rows
+}
+
+/**
+ * Linux `ss -ltnp`：`LISTEN 0 128 127.0.0.1:3000 0.0.0.0:* users:(("node",pid=1234,fd=20))`。
+ * 进程名/ PID 需要权限才看得见；拿不到就留空，不影响端口列表。
+ */
+export function parseSsOutput(stdout) {
+  const rows = []
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const text = line.trim()
+    if (!/^LISTEN\b/.test(text)) continue
+    const fields = text.split(/\s+/)
+    if (fields.length < 4) continue
+    const local = splitListenAddress(fields[3])
+    if (local === null) continue
+    const proc = /users:\(\("([^"]+)",pid=(\d+)/.exec(text)
+    rows.push({
+      host: local.host,
+      port: local.port,
+      pid: proc ? Number(proc[2]) : null,
+      process: proc ? proc[1] : '',
+    })
+  }
+  return rows
+}
+
+/** 4KB 以内抓 `<title>`；拿不到就空串（不报错），最多 120 字符。 */
+export function extractTitle(text, limit = 120) {
+  const match = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(String(text || ''))
+  if (match === null) return ''
+  const title = match[1]
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return title.slice(0, limit)
+}
+
+/** 跑一条命令，自带超时（不依赖 execFile 的 timeout 选项，方便测试注入）；永不 reject。 */
+function runCommand(exec, file, args, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false
+    let child = null
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      try { child?.kill?.() } catch {}
+      finish({ ok: false, code: null, stdout: '', error: `timeout after ${timeoutMs}ms` })
+    }, Math.max(1, timeoutMs))
+    try {
+      child = exec(file, args, { timeout: Math.max(1, timeoutMs), windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+        if (error) {
+          finish({
+            ok: false,
+            code: typeof error.code === 'number' ? error.code : null,
+            stdout: String(stdout || ''),
+            error: String(error.message || error),
+          })
+          return
+        }
+        finish({ ok: true, code: 0, stdout: String(stdout || ''), error: '' })
+      })
+    } catch (error) {
+      finish({ ok: false, code: null, stdout: '', error: String(error?.message || error) })
+    }
+  })
+}
+
+/** 简单延时（tasklist 宽限 / 兜底竞速用）。 */
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** 并发上限为 limit 的 map（探测最多同时 8 个）。 */
+async function mapLimit(items, limit, worker) {  const results = new Array(items.length)
+  let next = 0
+  const size = Math.min(Math.max(1, limit), items.length)
+  const runners = Array.from({ length: size }, async () => {
+    for (;;) {
+      const index = next
+      next += 1
+      if (index >= items.length) return
+      results[index] = await worker(items[index], index)
+    }
+  })
+  await Promise.all(runners)
+  return results
 }
 
 /** 解析 `/api/mobile/v1/preview/<ticket>/<path...>`；不是这个形状返回 null。 */
@@ -272,6 +498,9 @@ function createGateway(ctx, config = {}) {
   const tickets = new Map()
   /** @type {Map<string, { verdict: string, at: number }>} */
   const credentialCache = new Map()
+  /** 端口枚举：3s 缓存；并发的请求共用同一次扫描（前端一刷新不会打两次 netstat）。 */
+  let portsCache = null
+  let portsInflight = null
 
   const ownWebPort = () => (Number.isInteger(ctx.webServer?.port) ? ctx.webServer.port : null)
 
@@ -406,6 +635,305 @@ function createGateway(ctx, config = {}) {
     return verdict
   }
 
+  /** 同一个凭据校验给 ticket 与 ports 复用；false = 已经回过错误响应。 */
+  async function authorize(req, res, what) {
+    if (!options.requireCredential) return true
+    const credential = credentialOf(req)
+    if (!credential) {
+      sendJson(res, 401, {
+        ok: false,
+        error: { code: 'unauthorized', message: '缺少设备凭据（Authorization: Bearer 或 x-dsh-device-credential）' },
+      })
+      return false
+    }
+    const verdict = await verifyCredential(credential)
+    if (verdict === 'invalid') {
+      sendJson(res, 401, { ok: false, error: { code: 'unauthorized', message: '设备凭据无效或已吊销' } })
+      return false
+    }
+    if (verdict === 'forbidden') {
+      sendJson(res, 403, { ok: false, error: { code: 'permission-denied', message: '这枚设备凭据没有查看权限' } })
+      return false
+    }
+    if (verdict !== 'ok') {
+      sendJson(res, 503, {
+        ok: false,
+        error: {
+          code: 'auth-unavailable',
+          message: `无法向宿主 ${options.authOraclePath} 校验设备凭据（移动插件没装或没起？），${what}暂不可用`,
+        },
+      })
+      return false
+    }
+    return true
+  }
+
+  /* ---------------------------------------------------------- 端口枚举实现 */
+
+  /** 探测用哪个环回地址：候选行是 ::1 / :: 就拨 ::1，否则 127.0.0.1。 */
+  function probeHostFor(host) {
+    return host === '::1' || host === '::' ? '::1' : '127.0.0.1'
+  }
+
+  /**
+   * 跨平台枚举「谁在监听」。
+   * - win32：`netstat -ano` 解析 LISTENING，再用 `tasklist /FO CSV /NH` 补进程名；
+   * - darwin/linux：`lsof -nP -iTCP -sTCP:LISTEN` 优先，失败退 `ss -ltnp`。
+   * 所有命令共享一个 scanTimeoutMs 的总预算（不是每条 3s）。
+   * 返回 { rows, error }；error 非空表示枚举失败（前端据此区分「没服务」与「枚举失败」）。
+   */
+  async function enumerateListeningPorts() {
+    const deadline = Date.now() + options.scanTimeoutMs
+    const run = (file, args, budgetMs) => {
+      const left = Math.min(deadline - Date.now(), typeof budgetMs === 'number' ? budgetMs : Infinity)
+      if (left <= 0) return Promise.resolve({ ok: false, code: null, stdout: '', error: '枚举总预算已用完' })
+      return runCommand(options.execFile, file, args, left)
+    }
+
+    if (options.platform === 'win32') {
+      // netstat 与 tasklist 互不依赖，先并发起。
+      const netstatPromise = run('netstat', ['-ano'])
+      // 进程多的机器（本机 419 个进程）tasklist 实测 4–6s，超过 3s 预算就永远拿不到名字；
+      // 给它 1.2s 宽限，超时再并发用 PowerShell Get-Process（实测 ~0.95s）兜底。
+      const tasklistPromise = run('tasklist', ['/FO', 'CSV', '/NH'], 1_200)
+      const fallbackPromise = (async () => {
+        const quick = await Promise.race([
+          tasklistPromise.then((result) => (result.ok ? result : null)),
+          delay(700).then(() => null),
+        ])
+        if (quick !== null) return null
+        return run(
+          'powershell',
+          ['-NoProfile', '-NonInteractive', '-Command', 'Get-Process | ForEach-Object { $_.Id.ToString() + "," + $_.ProcessName }'],
+          Math.max(300, deadline - Date.now()),
+        )
+      })()
+
+      const [netstat, tasklist, fallback] = await Promise.all([netstatPromise, tasklistPromise, fallbackPromise])
+      if (!netstat.ok) return { rows: [], error: `netstat -ano 失败：${netstat.error}` }
+      const rows = parseNetstatOutput(netstat.stdout)
+      if (rows.length === 0) return { rows, error: '' }
+
+      // tasklist 被 1.2s 掐断时 stdout 里仍有已经打印出来的部分，能补多少补多少。
+      const names = new Map(parseTasklistOutput(tasklist.stdout))
+      if (fallback !== null && fallback.ok) {
+        for (const [pid, name] of parsePowerShellProcessOutput(fallback.stdout)) {
+          if (!names.has(pid)) names.set(pid, name)
+        }
+      }
+      for (const row of rows) row.process = names.get(row.pid) || ''
+      return { rows, error: '' }
+    }
+
+    const lsof = await run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN'])
+    // lsof 没有匹配时退出码是 1（不是「跑不了」）；其它失败才退 ss。
+    if (lsof.ok || lsof.code === 1) return { rows: parseLsofOutput(lsof.stdout), error: '' }
+    const ss = await run('ss', ['-ltnp'])
+    if (ss.ok) return { rows: parseSsOutput(ss.stdout), error: '' }
+    return { rows: [], error: `lsof 与 ss 都不可用（lsof: ${lsof.error || `exit ${lsof.code}`}；ss: ${ss.error}）` }
+  }
+
+  /** GET / 读前 4KB 抓 <title>；失败/超时/没有 title 都回空串，不抛。 */
+  function readTitle(host, port) {
+    return new Promise((resolve) => {
+      let settled = false
+      let request = null
+      const chunks = []
+      let size = 0
+      const finish = (title) => {
+        if (settled) return
+        settled = true
+        resolve(title || '')
+      }
+      const stop = () => {
+        try { request?.destroy() } catch {}
+      }
+      try {
+        request = http.request({
+          host, port, method: 'GET', path: '/', headers: { accept: 'text/html,*/*' }, agent: false,
+        }, (response) => {
+          if ((response.statusCode || 0) >= 400) {
+            response.resume()
+            finish('')
+            return
+          }
+          response.on('data', (chunk) => {
+            chunks.push(chunk)
+            size += chunk.length
+            const found = extractTitle(Buffer.concat(chunks).toString('utf8'))
+            if (found) {
+              finish(found)
+              stop()
+              return
+            }
+            if (size >= 4096) {
+              finish('')
+              stop()
+            }
+          })
+          response.on('end', () => finish(extractTitle(Buffer.concat(chunks).toString('utf8'))))
+          response.on('error', () => finish(''))
+        })
+        request.setTimeout(options.probeTimeoutMs, () => {
+          stop()
+          finish('')
+        })
+        request.on('error', () => finish(''))
+        request.end()
+      } catch {
+        finish('')
+      }
+    })
+  }
+
+  /** HEAD / 探活（不跟随重定向，非 2xx/3xx 视为不通）；通了再 GET 一次抓标题。 */
+  function probePort(entry) {
+    const host = probeHostFor(entry.host)
+    return new Promise((resolve) => {
+      let settled = false
+      let request = null
+      const finish = (value) => {
+        if (settled) return
+        settled = true
+        resolve(value)
+      }
+      try {
+        request = http.request({
+          host, port: entry.port, method: 'HEAD', path: '/', headers: { accept: 'text/html,*/*' }, agent: false,
+        }, (response) => {
+          const status = response.statusCode || 0
+          response.resume()
+          if (status < 200 || status >= 400) {
+            finish({ ok: false, status })
+            return
+          }
+          readTitle(host, entry.port).then(
+            (title) => finish({ ok: true, status, title }),
+            () => finish({ ok: true, status, title: '' }),
+          )
+        })
+        request.setTimeout(options.probeTimeoutMs, () => {
+          request.destroy(Object.assign(new Error('probe timeout'), { code: 'PROBE_TIMEOUT' }))
+        })
+        request.on('error', () => finish({ ok: false }))
+        request.end()
+      } catch {
+        finish({ ok: false })
+      }
+    })
+  }
+
+  /** 枚举 → 过滤 → 去重 → 探测 → 排序。返回全部候选（含黑名单/探测失败，带 reason）。 */
+  async function collectPorts() {
+    const enumerated = await enumerateListeningPorts()
+    const entries = []
+    const byPort = new Map()
+
+    for (const row of enumerated.rows) {
+      const host = normalizeListenHost(row.host)
+      if (!ALLOWED_LISTEN_HOSTS.has(host)) continue
+      if (!Number.isInteger(row.port) || row.port < 1024 || row.port > 65535) continue
+      const existing = byPort.get(row.port)
+      if (existing) {
+        // 同一端口 IPv4/IPv6 两条（netstat/lsof/ss 都会）：只留一条，优先回环 IPv4。
+        if (existing.host !== '127.0.0.1' && host === '127.0.0.1') existing.host = host
+        if (!existing.process && row.process) existing.process = row.process
+        if (existing.pid === null && row.pid !== null) existing.pid = row.pid
+        continue
+      }
+      const entry = { port: row.port, pid: row.pid ?? null, process: row.process || '', host, ok: false, reason: '' }
+      byPort.set(row.port, entry)
+      entries.push(entry)
+    }
+
+    // 黑名单（与发券/反代共用 blockedPorts()，含 ctx.webServer.port）不探测，直接标 reason。
+    const blocked = blockedPorts()
+    const probes = []
+    for (const entry of entries) {
+      if (blocked.has(entry.port)) entry.reason = 'blacklist'
+      else probes.push(entry)
+    }
+    await mapLimit(probes, options.probeConcurrency, async (entry) => {
+      const result = await probePort(entry)
+      if (result.ok) {
+        entry.ok = true
+        entry.status = result.status
+        if (result.title) entry.title = result.title
+        entry.reason = ''
+      } else {
+        entry.reason = 'probe-failed'
+      }
+    })
+
+    const rank = (port) => {
+      const index = COMMON_PORTS.indexOf(port)
+      return index === -1 ? COMMON_PORTS.length : index
+    }
+    entries.sort((a, b) => rank(a.port) - rank(b.port) || a.port - b.port)
+    return { entries, scannedAt: Date.now(), enumError: enumerated.error }
+  }
+
+  /** 3s 缓存 + 同一次扫描去重；refresh=1 跳过缓存。 */
+  async function snapshotPorts({ refresh }) {
+    if (!refresh && portsCache && Date.now() - portsCache.at < options.portsCacheTtlMs) {
+      return { ...portsCache, cached: true }
+    }
+    if (portsInflight) return portsInflight
+    portsInflight = (async () => {
+      try {
+        const scanned = await collectPorts()
+        portsCache = {
+          at: Date.now(),
+          entries: scanned.entries,
+          scannedAt: scanned.scannedAt,
+          enumError: scanned.enumError,
+        }
+        return { ...portsCache, cached: false }
+      } catch (error) {
+        // 兜底：枚举/探测里任何没被兜住的异常都不能变成 500，按「枚举失败」返回。
+        const failed = {
+          at: 0,
+          entries: [],
+          scannedAt: Date.now(),
+          enumError: `枚举失败：${error?.message || error}`,
+        }
+        return { ...failed, cached: false }
+      } finally {
+        portsInflight = null
+      }
+    })()
+    return portsInflight
+  }
+
+  /** 默认只回 ok:true；?all=1 给全部候选并带 reason。 */
+  function portsPayload(snapshot, all) {
+    const ports = snapshot.entries
+      .filter((entry) => (all ? true : entry.ok))
+      .map((entry) => {
+        const item = { port: entry.port, pid: entry.pid, process: entry.process, ok: entry.ok }
+        if (entry.status) item.status = entry.status
+        if (entry.title) item.title = entry.title
+        if (all && entry.reason) item.reason = entry.reason
+        return item
+      })
+    const payload = { ok: true, scannedAt: snapshot.scannedAt, cached: Boolean(snapshot.cached), ports }
+    if (snapshot.enumError) payload.enumError = snapshot.enumError
+    return payload
+  }
+
+  async function handlePorts(req, res, searchParams) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendJson(res, 405, {
+        ok: false,
+        error: { code: 'method-not-allowed', message: '端口枚举只接受 GET' },
+      }, { allow: 'GET, HEAD' })
+      return
+    }
+    if (!(await authorize(req, res, '端口枚举'))) return
+    const snapshot = await snapshotPorts({ refresh: searchParams.get('refresh') === '1' })
+    sendJson(res, 200, portsPayload(snapshot, searchParams.get('all') === '1'), {}, req.method === 'HEAD')
+  }
+
   /* --------------------------------------------------------------- 小工具 */
 
   function sendJson(res, status, payload, extra = {}, head = false) {
@@ -484,35 +1012,7 @@ function createGateway(ctx, config = {}) {
       return
     }
 
-    if (options.requireCredential) {
-      const credential = credentialOf(req)
-      if (!credential) {
-        sendJson(res, 401, {
-          ok: false,
-          error: { code: 'unauthorized', message: '缺少设备凭据（Authorization: Bearer 或 x-dsh-device-credential）' },
-        })
-        return
-      }
-      const verdict = await verifyCredential(credential)
-      if (verdict === 'invalid') {
-        sendJson(res, 401, { ok: false, error: { code: 'unauthorized', message: '设备凭据无效或已吊销' } })
-        return
-      }
-      if (verdict === 'forbidden') {
-        sendJson(res, 403, { ok: false, error: { code: 'permission-denied', message: '这枚设备凭据没有查看权限' } })
-        return
-      }
-      if (verdict !== 'ok') {
-        sendJson(res, 503, {
-          ok: false,
-          error: {
-            code: 'auth-unavailable',
-            message: `无法向宿主 ${options.authOraclePath} 校验设备凭据（移动插件没装或没起？），预览 ticket 暂不发放`,
-          },
-        })
-        return
-      }
-    }
+    if (!(await authorize(req, res, '预览 ticket'))) return
 
     let body
     try {
@@ -551,7 +1051,7 @@ function createGateway(ctx, config = {}) {
       ok: true,
       version: VERSION,
       service: name,
-      routes: [TICKET_PATH, `${PREFIX}/<ticket>/<path...>`, HEALTH_PATH],
+      routes: [TICKET_PATH, `${PREFIX}/<ticket>/<path...>`, HEALTH_PATH, PORTS_PATH],
       ticketTtlSec: Math.round(options.ticketTtlMs / 1000),
       ticketReuseLimit: options.ticketReuseLimit,
       requireCredential: Boolean(options.requireCredential),
@@ -561,6 +1061,14 @@ function createGateway(ctx, config = {}) {
       activeTickets: tickets.size,
       dshWebPort: ownWebPort(),
       blockedPorts: [...blockedPorts()].sort((a, b) => a - b),
+      portsScan: {
+        platform: options.platform,
+        scanTimeoutMs: options.scanTimeoutMs,
+        probeTimeoutMs: options.probeTimeoutMs,
+        cacheTtlMs: options.portsCacheTtlMs,
+        probeConcurrency: options.probeConcurrency,
+        commonPorts: [...COMMON_PORTS],
+      },
     }
   }
 
@@ -735,6 +1243,11 @@ function createGateway(ctx, config = {}) {
     }
 
     const target = new URL(req.url || '/', 'http://preview.invalid')
+    if (target.pathname === PORTS_PATH) {
+      // 端口枚举和发券同级：同一份凭据校验，失败 fail closed。
+      await handlePorts(req, res, target.searchParams)
+      return
+    }
     if (target.pathname === HEALTH_PATH) {
       sendJson(res, 200, healthPayload(), {}, req.method === 'HEAD')
       return
@@ -762,10 +1275,12 @@ function createGateway(ctx, config = {}) {
     handleTicket,
     handlePreview,
     healthPayload,
-    /** 卸载时清干净，不留 ticket/凭据缓存。 */
+    /** 卸载时清干净，不留 ticket/凭据/端口缓存。 */
     dispose() {
       tickets.clear()
       credentialCache.clear()
+      portsCache = null
+      portsInflight = null
     },
   }
 }
@@ -803,13 +1318,14 @@ export function apply(ctx, config = {}) {
     handler: (req, res) => gateway.handlePreview(req, res),
   }))
 
-  ctx.effect(() => () => gateway.dispose(), `${name}: 清 ticket 表`)
+  ctx.effect(() => () => gateway.dispose(), `${name}: 清 ticket 与端口缓存`)
 
   ctx.logger?.info?.(
-    '[%s] 已注册 %s 与 %s（凭据校验：%s；ticket %ds / %d 次）',
-    name, TICKET_PATH, `${PREFIX}/<ticket>/<path>`,
+    '[%s] 已注册 %s、%s 与 %s（凭据校验：%s；ticket %ds / %d 次；端口枚举：%s）',
+    name, TICKET_PATH, `${PREFIX}/<ticket>/<path>`, PORTS_PATH,
     gateway.options.requireCredential ? '开' : '关',
     Math.round(gateway.options.ticketTtlMs / 1000), gateway.options.ticketReuseLimit,
+    gateway.options.platform,
   )
 
   // 注意：apply 不能返回普通对象 —— Cordis 会把返回值当 effect/disposer 校验，

@@ -2,8 +2,8 @@
 
 ```powershell
 cd D:\Vibe\PWA\pwa-l\preview-bundle
-node test/host.mjs       # 宿主侧 33 条
-node test/sw.mjs         # Service Worker 14 条
+node test/host.mjs       # 宿主侧 46 条
+node test/sw.mjs         # Service Worker 15 条
 ```
 
 都是普通 Node ESM 脚本（Node 18+，实测 v24.10.0），只用 `node:assert` / `node:http` /
@@ -28,12 +28,23 @@ node test/sw.mjs         # Service Worker 14 条
    XFO/CSP 剥除、`Set-Cookie` Path 改写、gzip 解码再注入、路径+query 原样、
    剥 `cookie`/`x-dsh-*`/`accept-encoding`、`x-forwarded-prefix`、502、504、
    以及关掉凭据校验的场景。
+4. 端口枚举（场景 F–H）：
+   - 注入**假的 win32 命令**：8 条 netstat（含 445、6379、7897、8000、5173、同一端口的
+     v4/v6 两条、一个不回包的端口）+ tasklist，配一个真 200+`<title>` 的 server 和一个
+     「接受连接但永不回包」的 server；
+   - 断言：只返回 HTTP 可打开的那一个（`ok/title/pid/process/status` 全对）、默认过滤 445/6379/
+     DSH 自己端口/探测不通端口、v4+v6 去重、`?all=1` 带 `blacklist`/`probe-failed`、
+     常见端口优先 + 其余升序、`cached` 与 `?refresh=1` 的枚举次数（打桩计数）；
+   - 枚举失败：命令不存在 / 命令超时（`scanTimeoutMs: 120`）→ 200 + `ports: []` + `enumError`；
+   - 三个平台的解析器直接喂样例输出（macOS lsof / Linux ss / Windows netstat+tasklist）
+     以及 `<title>` 实体解码。
 
 ## sw.mjs —— Service Worker
 
 把 `../../sw.js` 放进 `node:vm`，桩掉 `self` / `fetch` / `caches` / `IndexedDB`：
 
 - 预览前缀（含子路径）被拦截，并补 `x-dsh-instance` + `Authorization: Bearer`；
+  `/api/mobile/v1/preview/ports`（UI 的地址列表）也走这条前缀，同样补头、不缓存；
 - 页面请求里自带的旧头会被最新凭据覆盖；
 - `postMessage({type:'preview-credentials'})` 写入 IDB（key `current`），token 变了能覆盖，
   回执 `preview-credentials-ack`；空串 = 清除；

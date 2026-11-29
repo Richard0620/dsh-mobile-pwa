@@ -9,9 +9,9 @@
 ```
 
 本目录是**独立 Cordis bundle**：不改 `dsh-mobile-plugin`、不碰中转 / Caddy / VPS，
-装上就多两条宿主路由，卸载即恢复。
+装上就多三条宿主路由（发券、反代、端口枚举），卸载即恢复。
 
-- 版本：`0.1.0`（`index.js` 里的 `VERSION` 与 `package.json` 必须一致，测试会断言）
+- 版本：`0.2.0`（`index.js` 里的 `VERSION` 与 `package.json` 必须一致，测试会断言）
 - 依赖：无（只用 node 内置模块；`dsh.bundle.patch` 里只插一条自己的插件行）
 - 已核到的宿主接口：`@deepseek-ai/dsh-host-webserver@0.2.2-rc.5`
   - `register(route): () => void`（`src/index.ts:445`），`route = { kind: 'exact'|'prefix', path, handler(req,res) }`
@@ -34,7 +34,7 @@ plugin_manager install_bundle  target = D:\Vibe\PWA\pwa-l\preview-bundle
 ```powershell
 # 宿主的 /api 闸门是一条更短的前缀路由；本前缀注册后，health 应回 200 而不是 401
 curl.exe -s -i http://127.0.0.1:49849/api/mobile/v1/preview/health
-# → 200 {"ok":true,"version":"0.1.0",...}
+# → 200 {"ok":true,"version":"0.2.0",...}
 ```
 
 （没装时这条路径会被宿主的 `/api` 兜底闸门回 `401 unauthorized`，这是正常现象。）
@@ -55,6 +55,7 @@ curl.exe -s -i http://127.0.0.1:49849/api/mobile/v1/preview/health
 | 1 | `/api/mobile/v1/preview-ticket` | `exact` | POST | body `{"port": 8000}` → `{ok, ticket, port, expiresAt, expiresIn, path}` |
 | 2 | `/api/mobile/v1/preview` | `prefix` | GET / HEAD | 反代：`/preview/<ticket>/<path...>` |
 | 3 | `/api/mobile/v1/preview/health` | （前缀内特判） | GET / HEAD | 自检，不需要 ticket |
+| 4 | `/api/mobile/v1/preview/ports` | （前缀内特判） | GET / HEAD | 枚举本机在监听、能 HTTP 打开的端口（同一份凭据校验） |
 
 发 ticket 的响应示例（`expiresIn` 固定 60）：
 
@@ -67,6 +68,76 @@ curl.exe -s -i http://127.0.0.1:49849/api/mobile/v1/preview/health
 （带 `x-preview-error` 响应头），状态码：`400` 形状/端口不合法 · `401` 票无效/过期/超次 ·
 `403` 黑名单端口/无权限 · `404` 上游原样 · `405` 非 GET/HEAD · `502` 上游连不上 ·
 `504` 上游超时。
+
+### 2.1 端口枚举 `GET /api/mobile/v1/preview/ports`
+
+用户不用手输端口：打开配置页就列出「电脑上已经起的服务」。**和发券同级**——同一份设备凭据校验，
+失败同样 fail closed（401/403/503）。
+
+```json
+{
+  "ok": true,
+  "scannedAt": 1795712345678,
+  "cached": false,
+  "ports": [
+    {"port": 5173, "pid": 1234, "process": "node", "ok": true, "status": 200, "title": "Vite + React"},
+    {"port": 8000, "pid": 5678, "process": "python", "ok": true, "status": 200, "title": "Directory listing for /"}
+  ]
+}
+```
+
+（上面是本机真实跑出来的一条精简样本，另外还带了 `cached` 字段；`?all=1` 时每条会多一个
+`reason`。）
+
+查询参数：
+
+| 参数 | 说明 |
+|---|---|
+| `refresh=1` | 跳过 3s 缓存，强制重新枚举 + 探测 |
+| `all=1` | 调试：返回**全部候选**（含黑名单、探测不通），每条带 `reason: "blacklist" \| "probe-failed"`；黑名单端口**不探测** |
+
+过滤顺序（与发券/反代**共用同一份 `blockedPorts()`**，没有第二份黑名单）：
+
+1. 只留监听地址 `127.0.0.1` / `0.0.0.0` / `::1` / `::`（`*` 归一成 `0.0.0.0`，
+   `::ffff:127.0.0.1` 归一成 `127.0.0.1`）；
+2. 丢掉 `port < 1024`（`?all=1` 也不返回，系统服务没有预览价值）；
+3. 丢掉 `blockedPorts()`：内置黑名单 + `extraBlockedPorts` + **`ctx.webServer.port`**；
+4. 同一端口 IPv4/IPv6 两条（netstat/lsof/ss 都会）只留一条，优先回环 IPv4；
+5. 探测：HEAD `/`（1.5s、**不跟随重定向**、非 2xx/3xx 视为不通）→ 通了再 GET 读前 4KB
+   抓 `<title>`（拿不到就留空，不报错）；并发上限 8；
+6. 排序：常见 dev 端口（3000/3001/4173/5000/5173/8000/8080/8888）按表内顺序优先，其余按端口号升序。
+
+跨平台：
+
+| 平台 | 枚举 | 进程名 |
+|---|---|---|
+| Windows | `netstat -ano` 取 TCP + LISTENING | `tasklist /FO CSV /NH`（主）；进程多的机器 tasklist 实测 4–6s，超过 1.2s 宽限就并发用 `powershell -NoProfile Get-Process`（实测 ~0.95s）兜底；tasklist 被掐断时**已输出的部分也照用** |
+| macOS | `lsof -nP -iTCP -sTCP:LISTEN`（退出码 1 = 没有匹配，不算失败） | lsof 的 COMMAND 列 |
+| Linux | 同上，lsof 不可用才退 `ss -ltnp` | lsof COMMAND / `ss` 的 `users:(("name",pid=…))`（无权限时留空） |
+
+所有命令共享 `scanTimeoutMs`（默认 3s）总预算；枚举**整体**失败（比如没装 netstat / 命令超时）
+时返回 **HTTP 200 + `ports: []` + `enumError: "..."`**，不抛、不 5xx。
+
+**前端如何区分「没有服务」与「枚举失败」**（字段级建议）：
+
+```js
+const d = await api('/api/mobile/v1/preview/ports');
+if (d.enumError) {
+  // 枚举失败：命令缺失/超时/权限。显示「读取端口列表失败」+ 重试按钮，别显示「没有服务」
+  showError(d.enumError);
+} else if (d.ports.length === 0) {
+  // 枚举成功，但电脑上没有可预览的 HTTP 服务（或都在黑名单/1024 以下）
+  showEmpty('电脑上还没有可预览的服务，先在电脑上把 dev server 起起来');
+} else {
+  showList(d.ports); // 每条 port/pid/process/title 都可用；点一条就直接去发 ticket
+}
+```
+
+- **别把顶层 `ok` 当「有服务」**：`ok: true` 只表示 HTTP 请求成功（枚举失败也是 true）；
+  有没有服务看 `ports.length`，枚举失败看 `enumError` 是否存在。
+- `cached: true` 表示 3s 内复用；`scannedAt` 是枚举时刻（可显示「刚刚扫描」）。
+- 用户点「刷新」时请带 `?refresh=1`，否则可能拿到 3s 内的旧列表。
+- `?all=1` 只给调试页用：`reason` 区分 `blacklist` / `probe-failed`，普通列表不要展示这些噪音。
 
 ---
 
@@ -127,6 +198,12 @@ curl.exe -s -i http://127.0.0.1:49849/api/mobile/v1/preview/health
 | `credentialCacheTtlMs` | `30000` | 凭据校验结果缓存（按 sha256） |
 | `authOraclePath` | `/api/mobile/v1/sessions` | 当作凭据 oracle 的宿主路由 |
 | `extraBlockedPorts` | `[]` | 追加黑名单端口 |
+| `platform` | `process.platform` | 端口枚举用哪个平台策略（测试注入用，YAML 里一般不用写） |
+| `execFile` | `node:child_process.execFile` | 跑外部命令的函数（测试注入用，YAML 里写不了） |
+| `scanTimeoutMs` | `3000` | 一次枚举（netstat/lsof/tasklist…）的总超时预算 |
+| `probeTimeoutMs` | `1500` | 单个端口 HEAD / GET 的超时 |
+| `portsCacheTtlMs` | `3000` | 端口列表缓存时长（`?refresh=1` 跳过） |
+| `probeConcurrency` | `8` | 同时探测的端口数上限 |
 
 ---
 
@@ -168,14 +245,17 @@ navigator.serviceWorker.controller.postMessage({
 
 UI 侧（另一个分支）要做的：
 
-1. `POST /api/mobile/v1/preview-ticket`，body `{port}`，**用现有的 `api()` 发**
+1. `GET /api/mobile/v1/preview/ports`（**用 `api()`**，自带凭据）拿「电脑上已经起的服务」，
+   按 §2.1 的字段区分空列表与 `enumError`；用户点某一条再去发 ticket；
+2. `POST /api/mobile/v1/preview-ticket`，body `{port}`，**用现有的 `api()` 发**
    （它会带 `authorization: Bearer` 与 `x-dsh-instance`，正是 oracle 要的凭据）；
-2. iframe 用同源 URL `/api/mobile/v1/preview/<ticket>/`，**不要加 `sandbox`**
+3. iframe 用同源 URL `/api/mobile/v1/preview/<ticket>/`，**不要加 `sandbox`**
    （沙箱会变不透明源，SW 与 cookie 都不生效）；
-3. 打开前 `await navigator.serviceWorker.ready` 且 `navigator.serviceWorker.controller` 非空，
+4. 打开前 `await navigator.serviceWorker.ready` 且 `navigator.serviceWorker.controller` 非空，
    否则提示「刷新一次」。**没有 SW 就没有 `x-dsh-instance`，中转直接 404 `not found`** ——
    提示文案要写清楚，别让人以为是 dev server 挂了；
-4. 页面先把 `{instanceId, token}` postMessage 给 SW，再建 iframe。
+5. 页面先把 `{instanceId, token}` postMessage 给 SW，再调 `ports` / 建 iframe。
+   `/preview/ports` 也在这条前缀下，所以 SW 已经会补头，**不需要再改 `sw.js`**。
 
 ---
 
@@ -183,8 +263,8 @@ UI 侧（另一个分支）要做的：
 
 ```powershell
 cd D:\Vibe\PWA\pwa-l\preview-bundle
-node test/host.mjs     # 33 条：宿主侧路由 / ticket / 黑名单 / 405 / base 注入 / 静态资源 / 超时 / 502
-node test/sw.mjs       # 14 条：SW 只拦预览前缀、补两个头、绝不写缓存、其它请求照旧
+node test/host.mjs     # 46 条：路由 / ticket / 反代改写 / 端口枚举 / 黑名单 / 跨平台解析 / 超时
+node test/sw.mjs       # 15 条：SW 只拦预览前缀、补两个头、绝不写缓存、其它请求照旧
 npm test               # 两个都跑（没有外部依赖）
 ```
 
@@ -192,6 +272,8 @@ npm test               # 两个都跑（没有外部依赖）
 
 - `test/host.mjs` 起一个真实的本地静态 dev server + 一个「宿主 emulator」（按
   `dsh-host-webserver@0.2.2-rc.5` 的 exact → 最长 prefix 匹配顺序实现），再用真实 HTTP 打它；
+  端口枚举部分注入假的 `netstat/tasklist` 输出、起一个真 200+title 的 server 和一个「不回包」
+  的 server 来验探测/超时；
 - `test/sw.mjs` 把 `../../sw.js` 放进 `node:vm`，桩掉 `self` / `fetch` / `caches` / `IndexedDB`。
 
 手工看一眼（宿主已装本 bundle、移动插件在线时）：
@@ -199,7 +281,10 @@ npm test               # 两个都跑（没有外部依赖）
 ```powershell
 $base = 'http://127.0.0.1:49849'
 curl.exe -s "$base/api/mobile/v1/preview/health"
-# 发 ticket（把 <TOKEN> 换成手机那条 Bearer；直连宿主时不需要 x-dsh-instance）
+# 端口枚举（<TOKEN> = 手机那条 Bearer；直连宿主时不需要 x-dsh-instance）
+curl.exe -s "$base/api/mobile/v1/preview/ports" -H "authorization: Bearer <TOKEN>"
+curl.exe -s "$base/api/mobile/v1/preview/ports?all=1&refresh=1" -H "authorization: Bearer <TOKEN>"
+# 发 ticket
 $t = (curl.exe -s -X POST "$base/api/mobile/v1/preview-ticket" `
       -H "authorization: Bearer <TOKEN>" -H "content-type: application/json" `
       -d '{"port":8123}' | ConvertFrom-Json).ticket
@@ -218,10 +303,14 @@ curl.exe -s -i "$base/api/mobile/v1/preview/$t/"
 - `<base>` 固定指到 ticket 根（任务规定的形状），嵌套子目录页面里的相对资源会指错。
 - 不支持 `host` 参数：目标固定 `127.0.0.1` / `::1`（双栈依次试，macOS 上 Vite 只监听 `::1`）。
 - 不做端口白名单（只做黑名单）、不开放私网/域名。
+- 端口枚举只看 `127.0.0.1 / 0.0.0.0 / ::1 / ::`，且 `port < 1024` 一律不返回；
+  进程名在极端情况下可能为空（tasklist 超时且 PowerShell 兜底也不可用）——`pid` 仍然准确。
+- 枚举 + 探测是实打实的本机操作：本机 59 个候选（48 个不通）冷启动约 3.8s；3s 内重复打开走缓存
+  （~6ms）。候选特别多的机器会更慢（并发上限 8、单端口 1.5s），这是刻意的限流。
 - **SW 是硬依赖**：SW 未接管 / 被系统清理 / 用户注销 → 中转 404 `not found`。
 
 ## 10. 回滚
 
-- 只回滚插件：`plugin_manager remove_bundle`（或禁用）→ 两条路由消失，宿主行为恢复原状；
+- 只回滚插件：`plugin_manager remove_bundle`（或禁用）→ 三条路由消失，宿主行为恢复原状；
 - 只回滚 PWA：`git revert` 带 `sw.js` 的那个 commit（预览分支删掉即可，其它逻辑不受影响）；
 - 本 bundle 没有迁移、没有落盘状态、没有后台定时器。
