@@ -327,3 +327,10 @@ $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resol
 1. **分支里不要改 `APP_VERSION` / `sw.js` 的 `CACHE`**。N 条分支各取一号必然撞车；统一由主会话在合并到 `main` 时取号。只有一个分支在跑时，仍按单双号约定。
 2. **台账 `PWA-优化清单.md` 只有主会话能改**。子会话/子代理在回报里写状态，由主会话落账——否则三条分支各改一次同一份文档，合并必冲突。
 3. **同一文件不要并行**。`index.html` 是单文件，两个需求同时改它，合并时只能手工挑；能串就串（例如 F1+F2 同属 dock 区，放同一条分支按顺序做）。
+
+## 台账与产物口径（2026-11-29 用户确认）
+
+1. **台账四列固定**：事项 / 相关文件路径 / 当前状态 / 下一步 TODO，写在 PWA-优化清单.md 的「0.5 在办事项台账」。新会话开工前先读那一节，做完或状态变了立刻改。
+2. **验证截图不入库**：只提交 `REPORT.md`；截图留在本地 `D:\Vibe\PWA\_screenshots\<批次>\`，报告里写路径。`.gitignore` 已挡 `docs/**/*.png|jpg`。
+3. **设计稿按需入库**：如果实现工作在同一条分支上做，设计稿就跟着那条分支走；不单独开 docs 分支往 main 合。
+4. **前端改动路径**：`index.html` 是 `src/` 的构建产物 → 改 `src/**` 后跑 `node scripts/build.mjs`，并有 `node scripts/build.mjs --check` 防漂移。不要再直接手改 `index.html`。

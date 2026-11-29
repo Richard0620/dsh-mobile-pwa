@@ -24,3 +24,6 @@ certs/
 
 # 临时 GitHub token（建库/推送用，用完即删）
 _token.txt
+# 验证/设计截图不入库（只留 REPORT.md 与设计 HTML）；本地看 _screenshots/
+docs/**/*.png
+docs/**/*.jpg
