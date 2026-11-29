@@ -32,14 +32,16 @@
  *
  * 目标：用户不用手输端口，打开配置页就列出「电脑上已经起的服务」。
  *
- * - 跨平台：win32 用 `netstat -ano`（LISTENING）+ `tasklist /FO CSV /NH` 补进程名；
+ * - 跨平台：win32 用 `netstat -ano`（LISTENING）拿到端口，`tasklist` 与 PowerShell
+ *   `Get-Process` **同时跑**（0.6s / 剩余预算，谁先成功用谁）补进程名；netstat 一回来就
+ *   开始 HTTP 探测，**进程名与探测重叠**，冷启动省 ~1s；
  *   darwin/linux 用 `lsof -nP -iTCP -sTCP:LISTEN`，失败退 `ss -ltnp`。所有命令共享
- *   `scanTimeoutMs`（默认 3s）总预算；枚举失败返回 `{ok:true, ports:[], enumError}`，
+ *   `scanTimeoutMs`（默认 2s）总预算；枚举失败返回 `{ok:true, ports:[], enumError}`，
  *   **不抛也不 5xx**——前端要能区分「没有服务」和「枚举失败」。
  * - 过滤（顺序）：只留 `127.0.0.1 / 0.0.0.0 / ::1 / ::` → 丢掉 `<1024` → 丢掉黑名单
  *   （与发券/反代共用 `blockedPorts()`，含 `ctx.webServer.port`）→ 同端口 v4/v6 去重。
- * - 探测：HEAD `/`（1.5s、不跟随重定向、非 2xx/3xx 视为不通），通了再 GET 读前 4KB
- *   抓 `<title>`（拿不到就空串）。默认只回 `ok:true`；`?all=1` 回全部候选并带
+ * - 探测：HEAD `/`（0.6s、不跟随重定向、非 2xx/3xx 视为不通），通了且是 HTML 再 GET
+ *   读前 4KB 抓 `<title>`（拿不到就空串）。默认只回 `ok:true`；`?all=1` 回全部候选并带
  *   `reason: 'blacklist' | 'probe-failed'`（调试用，**不探测**黑名单端口）。
  * - 排序：常见 dev 端口（3000/3001/4173/5000/5173/8000/8080/8888）按表内顺序优先，
  *   其余按端口号升序。
@@ -145,9 +147,9 @@ const DEFAULTS = {
   /** 跑外部命令的函数；默认 node:child_process.execFile。测试可注入。 */
   execFile: nodeExecFile,
   /** 一次枚举（netstat/lsof + tasklist 全部命令）的总超时。 */
-  scanTimeoutMs: 3_000,
-  /** 单个端口的 HEAD / GET 探测超时。 */
-  probeTimeoutMs: 1_500,
+  scanTimeoutMs: 2_000,
+  /** 单个端口的 HEAD / GET 探测超时（本机端口要么秒连要么秒拒）。 */
+  probeTimeoutMs: 600,
   /** 端口列表缓存多久（?refresh=1 跳过）。 */
   portsCacheTtlMs: 3_000,
   /** 同时探测的端口数上限。 */
@@ -389,13 +391,9 @@ function runCommand(exec, file, args, timeoutMs) {
   })
 }
 
-/** 简单延时（tasklist 宽限 / 兜底竞速用）。 */
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
 /** 并发上限为 limit 的 map（探测最多同时 8 个）。 */
-async function mapLimit(items, limit, worker) {  const results = new Array(items.length)
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length)
   let next = 0
   const size = Math.min(Math.max(1, limit), items.length)
   const runners = Array.from({ length: size }, async () => {
@@ -677,12 +675,15 @@ function createGateway(ctx, config = {}) {
 
   /**
    * 跨平台枚举「谁在监听」。
-   * - win32：`netstat -ano` 解析 LISTENING，再用 `tasklist /FO CSV /NH` 补进程名；
+   * - win32：`netstat -ano` 解析 LISTENING；`tasklist` 与 PowerShell `Get-Process` **同时跑**
+   *   （各给 0.6s / 剩余预算，谁先成功用谁），只为了补进程名。
    * - darwin/linux：`lsof -nP -iTCP -sTCP:LISTEN` 优先，失败退 `ss -ltnp`。
-   * 所有命令共享一个 scanTimeoutMs 的总预算（不是每条 3s）。
-   * 返回 { rows, error }；error 非空表示枚举失败（前端据此区分「没服务」与「枚举失败」）。
+   *
+   * 返回值：`{ rows, error, enrich }`。win32 的 `enrich` 是一个还没完成的 Promise<Map>：
+   * netstat 一回来就把 rows 交出去，让调用方**先开始 HTTP 探测**，进程名在路上补——
+   * 冷启动时探测和进程名查询重叠，省掉 ~1s。
    */
-  async function enumerateListeningPorts() {
+  async function listListeningPorts() {
     const deadline = Date.now() + options.scanTimeoutMs
     const run = (file, args, budgetMs) => {
       const left = Math.min(deadline - Date.now(), typeof budgetMs === 'number' ? budgetMs : Infinity)
@@ -691,46 +692,42 @@ function createGateway(ctx, config = {}) {
     }
 
     if (options.platform === 'win32') {
-      // netstat 与 tasklist 互不依赖，先并发起。
+      const stamp = (promise) => promise.then((result) => ({ result, at: Date.now() }))
       const netstatPromise = run('netstat', ['-ano'])
-      // 进程多的机器（本机 419 个进程）tasklist 实测 4–6s，超过 3s 预算就永远拿不到名字；
-      // 给它 1.2s 宽限，超时再并发用 PowerShell Get-Process（实测 ~0.95s）兜底。
-      const tasklistPromise = run('tasklist', ['/FO', 'CSV', '/NH'], 1_200)
-      const fallbackPromise = (async () => {
-        const quick = await Promise.race([
-          tasklistPromise.then((result) => (result.ok ? result : null)),
-          delay(700).then(() => null),
-        ])
-        if (quick !== null) return null
-        return run(
-          'powershell',
-          ['-NoProfile', '-NonInteractive', '-Command', 'Get-Process | ForEach-Object { $_.Id.ToString() + "," + $_.ProcessName }'],
-          Math.max(300, deadline - Date.now()),
-        )
-      })()
+      const tasklistPromise = stamp(run('tasklist', ['/FO', 'CSV', '/NH'], 600))
+      const powershellPromise = stamp(run(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-Command', 'Get-Process | ForEach-Object { $_.Id.ToString() + "," + $_.ProcessName }'],
+        Math.max(300, deadline - Date.now()),
+      ))
 
-      const [netstat, tasklist, fallback] = await Promise.all([netstatPromise, tasklistPromise, fallbackPromise])
-      if (!netstat.ok) return { rows: [], error: `netstat -ano 失败：${netstat.error}` }
-      const rows = parseNetstatOutput(netstat.stdout)
-      if (rows.length === 0) return { rows, error: '' }
-
-      // tasklist 被 1.2s 掐断时 stdout 里仍有已经打印出来的部分，能补多少补多少。
-      const names = new Map(parseTasklistOutput(tasklist.stdout))
-      if (fallback !== null && fallback.ok) {
-        for (const [pid, name] of parsePowerShellProcessOutput(fallback.stdout)) {
-          if (!names.has(pid)) names.set(pid, name)
-        }
+      const netstat = await netstatPromise
+      if (!netstat.ok) {
+        // 名称查询还在跑：别让它们拖住失败返回；反正调用方会忽略 enrich。
+        Promise.allSettled([tasklistPromise, powershellPromise])
+        return { rows: [], error: `netstat -ano 失败：${netstat.error}`, enrich: null }
       }
-      for (const row of rows) row.process = names.get(row.pid) || ''
-      return { rows, error: '' }
+      const rows = parseNetstatOutput(netstat.stdout)
+      const enrich = (async () => {
+        const [tasklistSettled, powershellSettled] = await Promise.all([tasklistPromise, powershellPromise])
+        // 谁先回用谁；两个都失败时，tasklist 被 0.6s 掐断前已打印的部分也照用。
+        const candidates = [
+          { at: tasklistSettled.at, names: tasklistSettled.result.ok ? parseTasklistOutput(tasklistSettled.result.stdout) : null },
+          { at: powershellSettled.at, names: powershellSettled.result.ok ? parsePowerShellProcessOutput(powershellSettled.result.stdout) : null },
+        ].filter((item) => item.names !== null).sort((a, b) => a.at - b.at)
+        return candidates.length > 0
+          ? candidates[0].names
+          : new Map(parseTasklistOutput(tasklistSettled.result.stdout))
+      })()
+      return { rows, error: '', enrich }
     }
 
     const lsof = await run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN'])
     // lsof 没有匹配时退出码是 1（不是「跑不了」）；其它失败才退 ss。
-    if (lsof.ok || lsof.code === 1) return { rows: parseLsofOutput(lsof.stdout), error: '' }
+    if (lsof.ok || lsof.code === 1) return { rows: parseLsofOutput(lsof.stdout), error: '', enrich: null }
     const ss = await run('ss', ['-ltnp'])
-    if (ss.ok) return { rows: parseSsOutput(ss.stdout), error: '' }
-    return { rows: [], error: `lsof 与 ss 都不可用（lsof: ${lsof.error || `exit ${lsof.code}`}；ss: ${ss.error}）` }
+    if (ss.ok) return { rows: parseSsOutput(ss.stdout), error: '', enrich: null }
+    return { rows: [], error: `lsof 与 ss 都不可用（lsof: ${lsof.error || `exit ${lsof.code}`}；ss: ${ss.error}）`, enrich: null }
   }
 
   /** GET / 读前 4KB 抓 <title>；失败/超时/没有 title 都回空串，不抛。 */
@@ -802,9 +799,15 @@ function createGateway(ctx, config = {}) {
           host, port: entry.port, method: 'HEAD', path: '/', headers: { accept: 'text/html,*/*' }, agent: false,
         }, (response) => {
           const status = response.statusCode || 0
+          const contentType = String(response.headers['content-type'] || '')
           response.resume()
           if (status < 200 || status >= 400) {
             finish({ ok: false, status })
+            return
+          }
+          // 明显不是 HTML（json / 图片 / 二进制）就不用再发一次 GET 找 title 了。
+          if (contentType !== '' && !isHtmlType(contentType)) {
+            finish({ ok: true, status, title: '' })
             return
           }
           readTitle(host, entry.port).then(
@@ -825,11 +828,11 @@ function createGateway(ctx, config = {}) {
 
   /** 枚举 → 过滤 → 去重 → 探测 → 排序。返回全部候选（含黑名单/探测失败，带 reason）。 */
   async function collectPorts() {
-    const enumerated = await enumerateListeningPorts()
+    const listed = await listListeningPorts()
     const entries = []
     const byPort = new Map()
 
-    for (const row of enumerated.rows) {
+    for (const row of listed.rows) {
       const host = normalizeListenHost(row.host)
       if (!ALLOWED_LISTEN_HOSTS.has(host)) continue
       if (!Number.isInteger(row.port) || row.port < 1024 || row.port > 65535) continue
@@ -865,12 +868,22 @@ function createGateway(ctx, config = {}) {
       }
     })
 
+    // win32 的进程名和 HTTP 探测是重叠跑的：这里先等探测，再用「已经在路上」的名称补。
+    if (listed.enrich && entries.length > 0) {
+      const names = await listed.enrich.catch(() => null)
+      if (names) {
+        for (const entry of entries) {
+          if (!entry.process && entry.pid !== null) entry.process = names.get(entry.pid) || ''
+        }
+      }
+    }
+
     const rank = (port) => {
       const index = COMMON_PORTS.indexOf(port)
       return index === -1 ? COMMON_PORTS.length : index
     }
     entries.sort((a, b) => rank(a.port) - rank(b.port) || a.port - b.port)
-    return { entries, scannedAt: Date.now(), enumError: enumerated.error }
+    return { entries, scannedAt: Date.now(), enumError: listed.error }
   }
 
   /** 3s 缓存 + 同一次扫描去重；refresh=1 跳过缓存。 */

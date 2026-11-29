@@ -2,7 +2,7 @@
 
 ```powershell
 cd D:\Vibe\PWA\pwa-l\preview-bundle
-node test/host.mjs       # 宿主侧 46 条
+node test/host.mjs       # 宿主侧 48 条
 node test/sw.mjs         # Service Worker 15 条
 ```
 
@@ -38,6 +38,11 @@ node test/sw.mjs         # Service Worker 15 条
    - 枚举失败：命令不存在 / 命令超时（`scanTimeoutMs: 120`）→ 200 + `ports: []` + `enumError`；
    - 三个平台的解析器直接喂样例输出（macOS lsof / Linux ss / Windows netstat+tasklist）
      以及 `<title>` 实体解码。
+5. 性能与并发（场景 I–J）：
+   - 三条桩命令都延迟 800ms → 仍能在 `scanTimeoutMs`（2s）内返回、不报 `enumError`
+     （tasklist 0.6s 宽限被掐断，netstat/PowerShell 的 0.8s 决定上界，远小于 2s）；
+   - 扫描进行中并发发两个请求 → `netstat` 只跑 1 次，两个响应的 `scannedAt` 相同、
+     `cached` 都是 `false`。
 
 ## sw.mjs —— Service Worker
 

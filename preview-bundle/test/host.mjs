@@ -834,6 +834,85 @@ check('extractTitle：实体解码、空白折叠、没有 title 回空串', () 
   assert.equal(extractTitle('<html><head></head></html>'), '')
 })
 
+/* ── 场景 I：性能——桩命令延迟 0.8s 仍在 2s 内返回 ────────────────── */
+console.log('\n# I. 性能：三条桩命令都延迟 0.8s，仍在 scanTimeoutMs(2s) 内返回')
+
+const closedProbe = http.createServer((_req, res) => res.end('x'))
+const slowClosedPort = await listen(closedProbe)
+await new Promise((resolve) => closedProbe.close(resolve))
+
+const slowStats = { netstat: 0, tasklist: 0, powershell: 0 }
+const delayedExec = (file, args, options, callback) => {
+  const name = String(file).toLowerCase()
+  const timer = setTimeout(() => {
+    if (name.includes('netstat')) {
+      slowStats.netstat += 1
+      callback(null, `  TCP    127.0.0.1:${slowClosedPort}         0.0.0.0:0              LISTENING       2001`, '')
+      return
+    }
+    if (name.includes('tasklist')) {
+      slowStats.tasklist += 1
+      callback(null, '"node.exe","2001","Console","1","1,234 K"', '')
+      return
+    }
+    slowStats.powershell += 1
+    callback(null, `2001,node`, '')
+  }, 800)
+  return { kill() { clearTimeout(timer) } }
+}
+const I = await bootGateway(upPort, {
+  platform: 'win32',
+  execFile: delayedExec,
+  probeTimeoutMs: 600,
+})
+const slowStartedAt = Date.now()
+const slowPorts = await getPorts(I.host, '?refresh=1')
+const slowElapsed = Date.now() - slowStartedAt
+check('延迟 0.8s 的命令：2s 内返回，且不报 enumError', () => {
+  assert.equal(slowPorts.status, 200)
+  assert.ok(slowElapsed < 2000, `实际耗时 ${slowElapsed}ms，应 < 2000ms`)
+  assert.ok(slowElapsed >= 700, `实际耗时 ${slowElapsed}ms，桩延迟应生效`)
+  const payload = json(slowPorts)
+  assert.equal(payload.ok, true)
+  assert.equal(payload.enumError, undefined)
+  assert.equal(slowStats.netstat, 1)
+})
+await I.host.close()
+
+/* ── 场景 J：扫描进行中并发进来的第二个请求共用同一次扫描 ────────── */
+console.log('\n# J. 并发请求共用同一次扫描（只跑一次枚举）')
+
+const concurrencyStats = { netstat: 0 }
+const slowNetstatExec = (file, args, options, callback) => {
+  const name = String(file).toLowerCase()
+  if (name.includes('netstat')) {
+    concurrencyStats.netstat += 1
+    setTimeout(() => {
+      callback(null, `  TCP    127.0.0.1:${slowClosedPort}         0.0.0.0:0              LISTENING       2001`, '')
+    }, 250)
+    return { kill() {} }
+  }
+  if (name.includes('tasklist')) {
+    setTimeout(() => callback(null, '"node.exe","2001","Console","1","1,234 K"', ''), 10)
+    return { kill() {} }
+  }
+  setTimeout(() => callback(Object.assign(new Error('spawn powershell ENOENT'), { code: 'ENOENT' })), 5)
+  return { kill() {} }
+}
+const J = await bootGateway(upPort, { platform: 'win32', execFile: slowNetstatExec, probeTimeoutMs: 600 })
+const [concurrentA, concurrentB] = await Promise.all([getPorts(J.host), getPorts(J.host)])
+const payloadA = json(concurrentA)
+const payloadB = json(concurrentB)
+check('两个并发请求只跑一次 netstat，且 scannedAt 相同', () => {
+  assert.equal(concurrentA.status, 200)
+  assert.equal(concurrentB.status, 200)
+  assert.equal(concurrencyStats.netstat, 1, `netstat 实际跑了 ${concurrencyStats.netstat} 次`)
+  assert.equal(payloadA.scannedAt, payloadB.scannedAt)
+  assert.equal(payloadA.cached, false)
+  assert.equal(payloadB.cached, false)
+})
+await J.host.close()
+
 /* ── 收尾 ───────────────────────────────────────────────────────── */
 await A.host.close()
 await new Promise((resolve) => upstream.server.close(resolve))

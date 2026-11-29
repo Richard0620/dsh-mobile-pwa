@@ -103,20 +103,35 @@ curl.exe -s -i http://127.0.0.1:49849/api/mobile/v1/preview/health
 2. 丢掉 `port < 1024`（`?all=1` 也不返回，系统服务没有预览价值）；
 3. 丢掉 `blockedPorts()`：内置黑名单 + `extraBlockedPorts` + **`ctx.webServer.port`**；
 4. 同一端口 IPv4/IPv6 两条（netstat/lsof/ss 都会）只留一条，优先回环 IPv4；
-5. 探测：HEAD `/`（1.5s、**不跟随重定向**、非 2xx/3xx 视为不通）→ 通了再 GET 读前 4KB
-   抓 `<title>`（拿不到就留空，不报错）；并发上限 8；
+5. 探测：HEAD `/`（**0.6s**、**不跟随重定向**、非 2xx/3xx 视为不通）→ 通了且
+   `content-type` 是 HTML（或没给）再 GET 读前 4KB 抓 `<title>`（拿不到就留空，不报错）；
+   并发上限 8；
 6. 排序：常见 dev 端口（3000/3001/4173/5000/5173/8000/8080/8888）按表内顺序优先，其余按端口号升序。
 
 跨平台：
 
 | 平台 | 枚举 | 进程名 |
 |---|---|---|
-| Windows | `netstat -ano` 取 TCP + LISTENING | `tasklist /FO CSV /NH`（主）；进程多的机器 tasklist 实测 4–6s，超过 1.2s 宽限就并发用 `powershell -NoProfile Get-Process`（实测 ~0.95s）兜底；tasklist 被掐断时**已输出的部分也照用** |
+| Windows | `netstat -ano` 取 TCP + LISTENING | `tasklist /FO CSV /NH`（主，最多等 **0.6s**）与 `powershell -NoProfile Get-Process`（实测 ~0.95s）**同时跑**，谁先成功用谁；tasklist 被掐断时**已输出的部分也照用**。netstat 一回来就交 rows 开始探测，进程名在路上补（两者重叠，冷启动省 ~1s） |
 | macOS | `lsof -nP -iTCP -sTCP:LISTEN`（退出码 1 = 没有匹配，不算失败） | lsof 的 COMMAND 列 |
 | Linux | 同上，lsof 不可用才退 `ss -ltnp` | lsof COMMAND / `ss` 的 `users:(("name",pid=…))`（无权限时留空） |
 
-所有命令共享 `scanTimeoutMs`（默认 3s）总预算；枚举**整体**失败（比如没装 netstat / 命令超时）
+所有命令共享 `scanTimeoutMs`（默认 **2s**）总预算；枚举**整体**失败（比如没装 netstat / 命令超时）
 时返回 **HTTP 200 + `ports: []` + `enumError: "..."`**，不抛、不 5xx。
+
+### 2.2 轻量首屏：前端可以先画缓存，再后台刷新
+
+前端会用 `localStorage` 缓存上次结果先画。服务端这边约定好三条，两边就不会打架：
+
+1. **不带参数** `GET /preview/ports`：允许走 3s 服务端缓存（命中时 `cached: true`）。
+   首屏/回到前台时用它——最快，而且不会每次都真的去跑 netstat。
+2. **`?refresh=1`**：强制重扫（跳过 3s 缓存，也跳过进行中的扫描之外的任何复用）。
+   只在用户「下拉 / 点刷新」时用，不要 focus 一次就发一次。
+3. **扫描进行中**并发进来的第二个请求**共用同一次扫描**（不会打两次 netstat），
+   两个响应带同一个 `scannedAt`；测试里有断言（打桩计数 netstat == 1）。
+
+推荐的 UI 顺序：`localStorage` 先画 → `GET /preview/ports`（不带参数，快）→ 用户主动刷新才
+`?refresh=1`；`cached`/`scannedAt` 可以显示「刚刚扫描 / 缓存」。
 
 **前端如何区分「没有服务」与「枚举失败」**（字段级建议）：
 
@@ -200,8 +215,8 @@ if (d.enumError) {
 | `extraBlockedPorts` | `[]` | 追加黑名单端口 |
 | `platform` | `process.platform` | 端口枚举用哪个平台策略（测试注入用，YAML 里一般不用写） |
 | `execFile` | `node:child_process.execFile` | 跑外部命令的函数（测试注入用，YAML 里写不了） |
-| `scanTimeoutMs` | `3000` | 一次枚举（netstat/lsof/tasklist…）的总超时预算 |
-| `probeTimeoutMs` | `1500` | 单个端口 HEAD / GET 的超时 |
+| `scanTimeoutMs` | `2000` | 一次枚举（netstat/lsof/tasklist…）的总超时预算 |
+| `probeTimeoutMs` | `600` | 单个端口 HEAD / GET 的超时 |
 | `portsCacheTtlMs` | `3000` | 端口列表缓存时长（`?refresh=1` 跳过） |
 | `probeConcurrency` | `8` | 同时探测的端口数上限 |
 
@@ -263,7 +278,7 @@ UI 侧（另一个分支）要做的：
 
 ```powershell
 cd D:\Vibe\PWA\pwa-l\preview-bundle
-node test/host.mjs     # 46 条：路由 / ticket / 反代改写 / 端口枚举 / 黑名单 / 跨平台解析 / 超时
+node test/host.mjs     # 48 条：路由 / ticket / 反代改写 / 端口枚举 / 黑名单 / 跨平台解析 / 性能 / 并发
 node test/sw.mjs       # 15 条：SW 只拦预览前缀、补两个头、绝不写缓存、其它请求照旧
 npm test               # 两个都跑（没有外部依赖）
 ```
@@ -305,8 +320,9 @@ curl.exe -s -i "$base/api/mobile/v1/preview/$t/"
 - 不做端口白名单（只做黑名单）、不开放私网/域名。
 - 端口枚举只看 `127.0.0.1 / 0.0.0.0 / ::1 / ::`，且 `port < 1024` 一律不返回；
   进程名在极端情况下可能为空（tasklist 超时且 PowerShell 兜底也不可用）——`pid` 仍然准确。
-- 枚举 + 探测是实打实的本机操作：本机 59 个候选（48 个不通）冷启动约 3.8s；3s 内重复打开走缓存
-  （~6ms）。候选特别多的机器会更慢（并发上限 8、单端口 1.5s），这是刻意的限流。
+- 枚举 + 探测是实打实的本机操作：本机 59 个候选（48 个不通）冷启动实测 **1.4–1.6s**
+  （netstat 与进程名查询、HTTP 探测重叠；单端口 0.6s 超时）；3s 内重复打开走缓存（~5ms）。
+  候选特别多的机器会更慢（并发上限 8、单端口 0.6s），这是刻意的限流。
 - **SW 是硬依赖**：SW 未接管 / 被系统清理 / 用户注销 → 中转 404 `not found`。
 
 ## 10. 回滚
