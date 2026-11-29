@@ -6,7 +6,7 @@ import { api } from '../core/api.js';
 import { openSheet, sheetIconSVG } from '../components/sheet.js';
 import { heroBackHeader } from '../components/chrome.js';
 import { createWorkspaceAt, openWorkspacePicker } from '../features/session-actions.js';
-import { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, createAcpTask, formatQuotaSub, loadQuota } from '../features/acp.js';
+import { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, buildQuotaCard, createAcpTask, formatQuotaSub, loadQuota } from '../features/acp.js';
 import { openSession, refreshAll } from '../features/sync.js';
 
 function renderNewSession(wrap) {
@@ -69,14 +69,13 @@ function renderNewSession(wrap) {
   };
   const modelChip = el('button', { class:'chip2' + (!isNative ? ' on' : ''), title:'选择对话模型', onclick: () => {
     const openDeepSeekModels = () => openSheet([
-      { label:'DSH 原生', sub:'桌面宿主会话 · 默认配置', icon:'⌘', checked: isNative,
+      { label:'DSH 原生', sub:'桌面宿主会话', icon:'⌘', checked: isNative,
         run: () => { state.newModelChoice = { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' }; render(); } },
-      { label:'DSH (ACP)', sub:'跨模型协作会话 · 可切换 API Key / 账号模型', icon:'⌘', checked: curChoice.agentId === 'dsh',
+      { label:'DSH (ACP)', sub:'跨模型协作会话', icon:'⌘', checked: curChoice.agentId === 'dsh',
         run: () => { state.newModelChoice = { agentId: 'dsh', modelId: '', effort: '', label: 'DSH (ACP)' }; render(); } },
-    ], `DeepSeek 模型 · ${formatQuotaSub('dsh')}`);
+    ], 'DeepSeek', buildQuotaCard('dsh'));
     const openAgyModels = () => openSheet(ACP_PRESET_MODELS.filter(m => m.agentId === 'agy').map(m => ({
       label: m.label,
-      sub: m.hasLevels ? '可选思考强度' : '自动调度',
       icon: '◈',
       checked: curChoice.agentId === 'agy' && curChoice.modelId === m.id,
       run: () => {
@@ -87,7 +86,7 @@ function renderNewSession(wrap) {
         }
         pickNewLevel(m);
       },
-    })), `Antigravity 模型 · ${formatQuotaSub('agy')}`);
+    })), 'Gemini / Antigravity', buildQuotaCard('agy'));
     openSheet([
       { label:'DeepSeek (DSH)', sub: formatQuotaSub('dsh'), icon:'⌘', checked: isNative || curChoice.agentId === 'dsh', run: openDeepSeekModels },
       { label:'Gemini / Antigravity', sub: formatQuotaSub('agy'), icon:'◈', checked: curChoice.agentId === 'agy', run: openAgyModels },

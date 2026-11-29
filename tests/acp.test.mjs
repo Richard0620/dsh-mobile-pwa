@@ -1,11 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acpEventsToMessages, acpModelSupportsLevel, formatQuotaSub, normPath } from '../src/features/acp.js';
+import { acpEventsToMessages, acpModelSupportsLevel, fmtResetIn, formatQuotaSub, normPath } from '../src/features/acp.js';
 
-test('formatQuotaSub renders DeepSeek balance and CLIProxyAPI account quotas', () => {
+test('fmtResetIn formats upcoming reset durations concisely', () => {
+  const now = Date.parse('2026-11-29T12:00:00Z');
+  assert.equal(fmtResetIn('2026-11-29T16:20:00Z', now), '4h 20m');
+  assert.equal(fmtResetIn('2026-12-04T13:00:00Z', now), '5d 1h');
+  assert.equal(fmtResetIn('2026-11-29T11:00:00Z', now), '');
+});
+
+test('formatQuotaSub renders DeepSeek balance and CLIProxyAPI summary quotas', () => {
   const q1 = {
     deepseek: { ok: true, currency: 'CNY', totalBalance: '325.52' },
-    geminiPool: { running: true, accountCount: 1, activeCount: 1, accounts: [{ email: 'a@g.com', geminiPct: 10, claudePct: 100 }] },
+    geminiPool: {
+      running: true,
+      accountCount: 1,
+      activeCount: 1,
+      accounts: [{ email: 'a@g.com', gemini: { h5: { pct: 66 }, weekly: { pct: 8 } } }],
+    },
   };
   const q2 = {
     geminiPool: {
@@ -13,15 +25,15 @@ test('formatQuotaSub renders DeepSeek balance and CLIProxyAPI account quotas', (
       accountCount: 2,
       activeCount: 2,
       accounts: [
-        { email: 'a@g.com', geminiPct: 10, claudePct: 100 },
-        { email: 'b@g.com', geminiPct: 100, claudePct: 80 },
+        { email: 'a@g.com', gemini: { weekly: { pct: 8 } } },
+        { email: 'b@g.com', gemini: { weekly: { pct: 100 } } },
       ],
     },
   };
   const qFallback = { geminiPool: { running: true, accountCount: 2, activeCount: 2 } };
   assert.equal(formatQuotaSub('dsh', q1), '余额：¥325.52');
-  assert.equal(formatQuotaSub('agy', q1), '1 账号 · Gemini 10% · Claude 100%');
-  assert.equal(formatQuotaSub('agy', q2), '2 账号 · Gemini 10%/100% · Claude 100%/80%');
+  assert.equal(formatQuotaSub('agy', q1), 'Gemini 5h 66% · 周 8%');
+  assert.equal(formatQuotaSub('agy', q2), '2 账号 · Gemini 周 8%/100%');
   assert.equal(formatQuotaSub('agy', qFallback), '账号池：2/2 在线');
   assert.equal(formatQuotaSub('dsh', null), '余额：—');
   assert.equal(formatQuotaSub('agy', null), '额度：—');

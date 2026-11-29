@@ -70,7 +70,7 @@ function sheetIconSVG(name) {
 }
 
 
-function openSheet(items, footerText) {
+function openSheet(items, footerText, headerNode) {
   const mask = el('div', { class:'mask', onclick: (e) => { if (e.target === mask) close(); } });
   const sheet = el('div', { class:'sheet', role:'dialog', 'aria-modal':'true', tabindex:'-1' });
   sheet.append(el('div', { class:'grab' }));
@@ -80,6 +80,7 @@ function openSheet(items, footerText) {
     sheet.append(el('div', { class:'shead', text: txt }));
     sheet.setAttribute('aria-label', txt);
   }
+  if (headerNode) sheet.append(headerNode);
   for (const it of items) {
     let label = String(it.label == null ? '' : it.label);
     let checked = !!it.checked;

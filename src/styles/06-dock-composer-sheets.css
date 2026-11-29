@@ -244,6 +244,21 @@
     font-family:inherit;cursor:pointer;-webkit-appearance:none;appearance:none}
   .sheet .ver{text-align:center;font-size:11px;color:var(--dim);opacity:.7;padding:6px 0 0;
     font-family:ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.04em}
+  .qcard{background:var(--bubble);border:1px solid var(--line);border-radius:14px;padding:10px 12px;
+    margin:2px 0 8px;display:flex;flex-direction:column;gap:8px;font-size:12px}
+  .qhead{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;font-size:12.5px}
+  .qref{border:1px solid var(--line);background:var(--card);color:var(--dim);border-radius:8px;
+    padding:2px 8px;font-size:11px;cursor:pointer;line-height:1.5}
+  .qsec{font-size:10.5px;letter-spacing:.06em;color:var(--dim);font-weight:600;text-transform:uppercase;margin-top:2px}
+  .qrow{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12px}
+  .qpct{font-weight:600}
+  .qrst{font-size:11px;color:var(--dim)}
+  .qbar{height:5px;border-radius:99px;background:var(--line);overflow:hidden;margin-top:3px}
+  .qfill{height:100%;border-radius:99px;transition:width .25s ease}
+  .qfill.ok{background:#16a34a}
+  .qfill.warn{background:#d97706}
+  .qfill.low{background:#dc2626}
+  .qdiv{border-top:1px dashed var(--line);margin:2px 0}
   .pair{height:var(--vvh,100dvh);min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;
     display:flex;flex-direction:column;justify-content:flex-start;gap:12px;
     padding:calc(40px + var(--safe-t)) 28px calc(32px + var(--safe-b));max-width:420px;margin:0 auto}

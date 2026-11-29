@@ -11,7 +11,7 @@ import { setNetMode } from '../core/net.js';
 import { openSheet } from '../components/sheet.js';
 import { openInfoBox } from '../components/chrome.js';
 import { openFileDrawer, samePath } from '../components/file-drawer.js';
-import { acpSetModel, acpTaskMeta, formatQuotaSub, isAcpSession, loadQuota } from './acp.js';
+import { acpSetModel, acpTaskMeta, buildQuotaCard, isAcpSession, loadQuota } from './acp.js';
 
 function workspaceOf(sessionId) {
   for (const w of state.workspaces) {
@@ -523,17 +523,16 @@ function openModelPicker() {
   const isAcp = isAcpSession(state.sessionId);
   const sess = isAcp ? (state.acpSessions || []).find(x => x.sessionId === state.sessionId) : null;
   const isDsh = (sess && sess.acpAgentId === 'dsh') || groups.some(g => (g.models || []).some(m => /^deepseek/i.test(m.name || m.id || '')));
-  const qSub = isAcp ? formatQuotaSub(isDsh ? 'dsh' : 'agy') : '';
+  const headerNode = isAcp
+    ? buildQuotaCard(isDsh ? 'dsh' : 'agy')
+    : (state.quota && state.quota.deepseek && state.quota.deepseek.ok ? buildQuotaCard('dsh') : null);
   const items = [];
   for (const g of groups) {
     for (const m of (g.models || [])) {
       const isCur = !!(cur && cur.provider === g.id && cur.model === m.id);
       const label = m.name || m.id;
-      let channel = g.name || g.id;
-      if (/^DeepSeek Account\//i.test(label)) channel = 'DeepSeek 官网账号';
-      else if (/^DeepSeek\//i.test(label)) channel = 'API Key 计费';
-      else if (isAcp) channel = (m.reasoning && m.reasoning.efforts && m.reasoning.efforts.length) ? '可选思考强度' : '自动调度';
-      const sub = [channel, isCur && cur.reasoningEffort ? cur.reasoningEffort : ''].filter(Boolean).join(' · ');
+      const sub = [!isAcp ? (g.name || g.id) : '', isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
+        .filter(Boolean).join(' · ');
       items.push({
         label,
         sub,
@@ -543,8 +542,7 @@ function openModelPicker() {
       });
     }
   }
-  const curLabel = typeof state.model === 'string' ? state.model : (state.model && state.model.model) || '?';
-  openSheet(items, `模型 · ${curLabel}${qSub ? ' · ' + qSub : ''}`);
+  openSheet(items, '选择模型', headerNode);
 }
 
 

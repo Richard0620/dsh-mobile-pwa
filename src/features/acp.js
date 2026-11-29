@@ -1,4 +1,5 @@
 import { state } from '../core/state.js';
+import { el } from '../core/dom.js';
 
 const ACP_TOKEN_KEY = 'dsh.acp.token';
 
@@ -49,6 +50,19 @@ async function loadQuota(force = false) {
   }
 }
 
+function fmtResetIn(iso, now = Date.now()) {
+  if (!iso) return '';
+  const ms = Date.parse(iso) - now;
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const mins = Math.floor(ms / 60000);
+  const d = Math.floor(mins / 1440);
+  const h = Math.floor((mins % 1440) / 60);
+  const m = mins % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
 function formatQuotaSub(kind, q = state.quota) {
   if (kind === 'dsh') {
     const ds = q && q.deepseek;
@@ -60,21 +74,91 @@ function formatQuotaSub(kind, q = state.quota) {
   }
   const gp = q && q.geminiPool;
   if (gp && gp.running) {
-    if (Array.isArray(gp.accounts) && gp.accounts.length) {
-      const gPcts = gp.accounts.map(a => a.geminiPct).filter(v => v != null);
-      const cPcts = gp.accounts.map(a => a.claudePct).filter(v => v != null);
-      const parts = [
-        `${gp.activeCount || gp.accounts.length} 账号`,
-        gPcts.length ? `Gemini ${gPcts.map(v => `${v}%`).join('/')}` : '',
-        cPcts.length ? `Claude ${cPcts.map(v => `${v}%`).join('/')}` : '',
-      ].filter(Boolean);
-      if (parts.length > 1) return parts.join(' · ');
+    const accs = Array.isArray(gp.accounts) ? gp.accounts : [];
+    if (accs.length === 1) {
+      const g = accs[0].gemini;
+      if (g && (g.h5 || g.weekly)) {
+        const parts = [g.h5 ? `5h ${g.h5.pct}%` : '', g.weekly ? `周 ${g.weekly.pct}%` : ''].filter(Boolean);
+        if (parts.length) return `Gemini ${parts.join(' · ')}`;
+      }
+    } else if (accs.length > 1) {
+      const w = accs.map(a => a.gemini && a.gemini.weekly && `${a.gemini.weekly.pct}%`).filter(Boolean);
+      if (w.length) return `${accs.length} 账号 · Gemini 周 ${w.join('/')}`;
     }
     return gp.accountCount > 0
       ? `账号池：${gp.activeCount}/${gp.accountCount} 在线`
       : '账号池：已启动（未登录账号）';
   }
   return '额度：—';
+}
+
+function quotaTone(pct) {
+  return pct <= 15 ? 'low' : pct <= 55 ? 'warn' : 'ok';
+}
+
+function renderBucketRow(label, b) {
+  if (!b) return null;
+  const rst = fmtResetIn(b.resetTime);
+  return el('div', {},
+    el('div', { class: 'qrow' },
+      el('span', { text: label }),
+      el('span', { class: 'qpct', text: `${b.pct}%` }),
+      rst ? el('span', { class: 'qrst', text: `${rst} 后重置` }) : null),
+    el('div', { class: 'qbar' },
+      el('div', { class: `qfill ${quotaTone(b.pct)}`, style: `width:${Math.max(0, Math.min(100, b.pct))}%` })));
+}
+
+function buildQuotaCard(kind) {
+  const box = el('div', { class: 'qcard' });
+  const paint = () => {
+    box.innerHTML = '';
+    const refBtn = el('button', { class: 'qref', type: 'button', text: '↻ 刷新', onclick: async () => {
+      refBtn.disabled = true;
+      refBtn.textContent = '刷新中…';
+      await loadQuota(true);
+      paint();
+    } });
+    if (kind === 'dsh') {
+      const ds = state.quota && state.quota.deepseek;
+      const val = (ds && ds.ok && ds.totalBalance != null)
+        ? `${ds.currency === 'USD' ? '$' : '¥'}${ds.totalBalance}` : '—';
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: `DeepSeek API 余额：${val}` }),
+        refBtn));
+      return;
+    }
+    const gp = state.quota && state.quota.geminiPool;
+    const accs = (gp && Array.isArray(gp.accounts)) ? gp.accounts : [];
+    if (!gp || !gp.running || !accs.length) {
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: gp && gp.running ? '账号池：未登录账号' : '账号池：未连接 CLIProxyAPI' }),
+        refBtn));
+      return;
+    }
+    accs.forEach((a, idx) => {
+      if (idx > 0) box.append(el('div', { class: 'qdiv' }));
+      const name = String(a.email || `账号 ${idx + 1}`).split('@')[0];
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: name }),
+        idx === 0 ? refBtn : null));
+      if (a.gemini) {
+        box.append(el('div', { class: 'qsec', text: 'Gemini' }));
+        const r5 = renderBucketRow('5h 限额', a.gemini.h5);
+        const rw = renderBucketRow('周限额', a.gemini.weekly);
+        if (r5) box.append(r5);
+        if (rw) box.append(rw);
+      }
+      if (a.claude) {
+        box.append(el('div', { class: 'qsec', text: 'Claude / GPT' }));
+        const r5 = renderBucketRow('5h 限额', a.claude.h5);
+        const rw = renderBucketRow('周限额', a.claude.weekly);
+        if (r5) box.append(r5);
+        if (rw) box.append(rw);
+      }
+    });
+  };
+  paint();
+  return box;
 }
 
 function acpModelSupportsLevel(modelId) {
@@ -207,20 +291,16 @@ async function acpTaskMeta(sid) {
     id: o.value || o.id,
     name: o.name || o.label || o.value || o.id,
   }));
-  const rawModels = (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length)
-    ? modelOpt.options.map(o => {
-        const id = o.value || o.id;
-        return {
-          id,
-          name: o.name || o.label || id,
-          reasoning: (efforts.length && acpModelSupportsLevel(id)) ? { efforts } : undefined,
-        };
-      })
-    : ACP_PRESET_MODELS.filter(m => m.id).map(m => ({
-        id: m.id,
-        name: m.label,
-        reasoning: (efforts.length && acpModelSupportsLevel(m.id)) ? { efforts } : undefined,
-      }));
+  const rawOpts = (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length)
+    ? modelOpt.options.map(o => ({ id: o.value || o.id, name: o.name || o.label || o.value || o.id }))
+    : ACP_PRESET_MODELS.filter(m => m.id).map(m => ({ id: m.id, name: m.label }));
+  const isAgy = (t && t.agentId === 'agy') || rawOpts.some(m => String(m.id).startsWith('gemini-4-'));
+  const agyEfforts = efforts.length ? efforts : (isAgy ? ACP_THOUGHT_LEVELS.map(lv => ({ id: lv.id, name: lv.label })) : []);
+  const rawModels = rawOpts.map(m => ({
+    id: m.id,
+    name: m.name,
+    reasoning: (agyEfforts.length && acpModelSupportsLevel(m.id)) ? { efforts: agyEfforts } : undefined,
+  }));
   const curModel = (modelOpt && modelOpt.currentValue) || (t && t.model) || '';
   const curEffort = acpModelSupportsLevel(curModel) ? ((effortOpt && effortOpt.currentValue) || '') : '';
   const modeOpt = opts.find(o => o && o.id === 'mode');
@@ -231,12 +311,12 @@ async function acpTaskMeta(sid) {
   }));
   const modeCurrent = (modeOpt && modeOpt.currentValue) || (t && t.mode) || '';
   return {
-    groups: [{ id: 'acp', name: '额度：—', models: rawModels }],
+    groups: [{ id: 'acp', name: 'ACP', models: rawModels }],
     current: {
       provider: 'acp',
       model: curModel,
       reasoningEffort: curEffort,
-      effortConfigId: effortOpt ? effortOpt.id : '',
+      effortConfigId: (effortOpt && effortOpt.id) || (isAgy ? 'thought_level' : ''),
     },
     modeOptions,
     modeCurrent,
@@ -463,7 +543,9 @@ export {
   acpTaskMeta,
   acpToken,
   acpUploadAttachment,
+  buildQuotaCard,
   createAcpTask,
+  fmtResetIn,
   formatQuotaSub,
   isAcpSession,
   loadAcpSessionData,

@@ -1061,6 +1061,21 @@
     font-family:inherit;cursor:pointer;-webkit-appearance:none;appearance:none}
   .sheet .ver{text-align:center;font-size:11px;color:var(--dim);opacity:.7;padding:6px 0 0;
     font-family:ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.04em}
+  .qcard{background:var(--bubble);border:1px solid var(--line);border-radius:14px;padding:10px 12px;
+    margin:2px 0 8px;display:flex;flex-direction:column;gap:8px;font-size:12px}
+  .qhead{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;font-size:12.5px}
+  .qref{border:1px solid var(--line);background:var(--card);color:var(--dim);border-radius:8px;
+    padding:2px 8px;font-size:11px;cursor:pointer;line-height:1.5}
+  .qsec{font-size:10.5px;letter-spacing:.06em;color:var(--dim);font-weight:600;text-transform:uppercase;margin-top:2px}
+  .qrow{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12px}
+  .qpct{font-weight:600}
+  .qrst{font-size:11px;color:var(--dim)}
+  .qbar{height:5px;border-radius:99px;background:var(--line);overflow:hidden;margin-top:3px}
+  .qfill{height:100%;border-radius:99px;transition:width .25s ease}
+  .qfill.ok{background:#16a34a}
+  .qfill.warn{background:#d97706}
+  .qfill.low{background:#dc2626}
+  .qdiv{border-top:1px dashed var(--line);margin:2px 0}
   .pair{height:var(--vvh,100dvh);min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;
     display:flex;flex-direction:column;justify-content:flex-start;gap:12px;
     padding:calc(40px + var(--safe-t)) 28px calc(32px + var(--safe-b));max-width:420px;margin:0 auto}
@@ -2856,7 +2871,7 @@ function sheetIconSVG(name) {
 }
 
 
-function openSheet(items, footerText) {
+function openSheet(items, footerText, headerNode) {
   const mask = el('div', { class:'mask', onclick: (e) => { if (e.target === mask) close(); } });
   const sheet = el('div', { class:'sheet', role:'dialog', 'aria-modal':'true', tabindex:'-1' });
   sheet.append(el('div', { class:'grab' }));
@@ -2866,6 +2881,7 @@ function openSheet(items, footerText) {
     sheet.append(el('div', { class:'shead', text: txt }));
     sheet.setAttribute('aria-label', txt);
   }
+  if (headerNode) sheet.append(headerNode);
   for (const it of items) {
     let label = String(it.label == null ? '' : it.label);
     let checked = !!it.checked;
@@ -4654,6 +4670,7 @@ return { autoReadLatest, cancelVoiceInput, primeSpeech, setSpeechAuto, setSpeech
 // === src/features/acp.js ===
 const __m23 = (() => {
 const { state } = __m2;
+const { el } = __m3;
 
 const ACP_TOKEN_KEY = 'dsh.acp.token';
 
@@ -4704,6 +4721,19 @@ async function loadQuota(force = false) {
   }
 }
 
+function fmtResetIn(iso, now = Date.now()) {
+  if (!iso) return '';
+  const ms = Date.parse(iso) - now;
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const mins = Math.floor(ms / 60000);
+  const d = Math.floor(mins / 1440);
+  const h = Math.floor((mins % 1440) / 60);
+  const m = mins % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
 function formatQuotaSub(kind, q = state.quota) {
   if (kind === 'dsh') {
     const ds = q && q.deepseek;
@@ -4715,21 +4745,91 @@ function formatQuotaSub(kind, q = state.quota) {
   }
   const gp = q && q.geminiPool;
   if (gp && gp.running) {
-    if (Array.isArray(gp.accounts) && gp.accounts.length) {
-      const gPcts = gp.accounts.map(a => a.geminiPct).filter(v => v != null);
-      const cPcts = gp.accounts.map(a => a.claudePct).filter(v => v != null);
-      const parts = [
-        `${gp.activeCount || gp.accounts.length} 账号`,
-        gPcts.length ? `Gemini ${gPcts.map(v => `${v}%`).join('/')}` : '',
-        cPcts.length ? `Claude ${cPcts.map(v => `${v}%`).join('/')}` : '',
-      ].filter(Boolean);
-      if (parts.length > 1) return parts.join(' · ');
+    const accs = Array.isArray(gp.accounts) ? gp.accounts : [];
+    if (accs.length === 1) {
+      const g = accs[0].gemini;
+      if (g && (g.h5 || g.weekly)) {
+        const parts = [g.h5 ? `5h ${g.h5.pct}%` : '', g.weekly ? `周 ${g.weekly.pct}%` : ''].filter(Boolean);
+        if (parts.length) return `Gemini ${parts.join(' · ')}`;
+      }
+    } else if (accs.length > 1) {
+      const w = accs.map(a => a.gemini && a.gemini.weekly && `${a.gemini.weekly.pct}%`).filter(Boolean);
+      if (w.length) return `${accs.length} 账号 · Gemini 周 ${w.join('/')}`;
     }
     return gp.accountCount > 0
       ? `账号池：${gp.activeCount}/${gp.accountCount} 在线`
       : '账号池：已启动（未登录账号）';
   }
   return '额度：—';
+}
+
+function quotaTone(pct) {
+  return pct <= 15 ? 'low' : pct <= 55 ? 'warn' : 'ok';
+}
+
+function renderBucketRow(label, b) {
+  if (!b) return null;
+  const rst = fmtResetIn(b.resetTime);
+  return el('div', {},
+    el('div', { class: 'qrow' },
+      el('span', { text: label }),
+      el('span', { class: 'qpct', text: `${b.pct}%` }),
+      rst ? el('span', { class: 'qrst', text: `${rst} 后重置` }) : null),
+    el('div', { class: 'qbar' },
+      el('div', { class: `qfill ${quotaTone(b.pct)}`, style: `width:${Math.max(0, Math.min(100, b.pct))}%` })));
+}
+
+function buildQuotaCard(kind) {
+  const box = el('div', { class: 'qcard' });
+  const paint = () => {
+    box.innerHTML = '';
+    const refBtn = el('button', { class: 'qref', type: 'button', text: '↻ 刷新', onclick: async () => {
+      refBtn.disabled = true;
+      refBtn.textContent = '刷新中…';
+      await loadQuota(true);
+      paint();
+    } });
+    if (kind === 'dsh') {
+      const ds = state.quota && state.quota.deepseek;
+      const val = (ds && ds.ok && ds.totalBalance != null)
+        ? `${ds.currency === 'USD' ? '$' : '¥'}${ds.totalBalance}` : '—';
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: `DeepSeek API 余额：${val}` }),
+        refBtn));
+      return;
+    }
+    const gp = state.quota && state.quota.geminiPool;
+    const accs = (gp && Array.isArray(gp.accounts)) ? gp.accounts : [];
+    if (!gp || !gp.running || !accs.length) {
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: gp && gp.running ? '账号池：未登录账号' : '账号池：未连接 CLIProxyAPI' }),
+        refBtn));
+      return;
+    }
+    accs.forEach((a, idx) => {
+      if (idx > 0) box.append(el('div', { class: 'qdiv' }));
+      const name = String(a.email || `账号 ${idx + 1}`).split('@')[0];
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: name }),
+        idx === 0 ? refBtn : null));
+      if (a.gemini) {
+        box.append(el('div', { class: 'qsec', text: 'Gemini' }));
+        const r5 = renderBucketRow('5h 限额', a.gemini.h5);
+        const rw = renderBucketRow('周限额', a.gemini.weekly);
+        if (r5) box.append(r5);
+        if (rw) box.append(rw);
+      }
+      if (a.claude) {
+        box.append(el('div', { class: 'qsec', text: 'Claude / GPT' }));
+        const r5 = renderBucketRow('5h 限额', a.claude.h5);
+        const rw = renderBucketRow('周限额', a.claude.weekly);
+        if (r5) box.append(r5);
+        if (rw) box.append(rw);
+      }
+    });
+  };
+  paint();
+  return box;
 }
 
 function acpModelSupportsLevel(modelId) {
@@ -4862,20 +4962,16 @@ async function acpTaskMeta(sid) {
     id: o.value || o.id,
     name: o.name || o.label || o.value || o.id,
   }));
-  const rawModels = (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length)
-    ? modelOpt.options.map(o => {
-        const id = o.value || o.id;
-        return {
-          id,
-          name: o.name || o.label || id,
-          reasoning: (efforts.length && acpModelSupportsLevel(id)) ? { efforts } : undefined,
-        };
-      })
-    : ACP_PRESET_MODELS.filter(m => m.id).map(m => ({
-        id: m.id,
-        name: m.label,
-        reasoning: (efforts.length && acpModelSupportsLevel(m.id)) ? { efforts } : undefined,
-      }));
+  const rawOpts = (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length)
+    ? modelOpt.options.map(o => ({ id: o.value || o.id, name: o.name || o.label || o.value || o.id }))
+    : ACP_PRESET_MODELS.filter(m => m.id).map(m => ({ id: m.id, name: m.label }));
+  const isAgy = (t && t.agentId === 'agy') || rawOpts.some(m => String(m.id).startsWith('gemini-4-'));
+  const agyEfforts = efforts.length ? efforts : (isAgy ? ACP_THOUGHT_LEVELS.map(lv => ({ id: lv.id, name: lv.label })) : []);
+  const rawModels = rawOpts.map(m => ({
+    id: m.id,
+    name: m.name,
+    reasoning: (agyEfforts.length && acpModelSupportsLevel(m.id)) ? { efforts: agyEfforts } : undefined,
+  }));
   const curModel = (modelOpt && modelOpt.currentValue) || (t && t.model) || '';
   const curEffort = acpModelSupportsLevel(curModel) ? ((effortOpt && effortOpt.currentValue) || '') : '';
   const modeOpt = opts.find(o => o && o.id === 'mode');
@@ -4886,12 +4982,12 @@ async function acpTaskMeta(sid) {
   }));
   const modeCurrent = (modeOpt && modeOpt.currentValue) || (t && t.mode) || '';
   return {
-    groups: [{ id: 'acp', name: '额度：—', models: rawModels }],
+    groups: [{ id: 'acp', name: 'ACP', models: rawModels }],
     current: {
       provider: 'acp',
       model: curModel,
       reasoningEffort: curEffort,
-      effortConfigId: effortOpt ? effortOpt.id : '',
+      effortConfigId: (effortOpt && effortOpt.id) || (isAgy ? 'thought_level' : ''),
     },
     modeOptions,
     modeCurrent,
@@ -5100,7 +5196,7 @@ async function loadAcpSubagentMessages(childSid) {
   const evRes = await acpApi(`/api/v1/tasks/${encodeURIComponent(taskId)}/events?thinking=0&limit=150`);
   return acpEventsToMessages((evRes && evRes.events) || []);
 }
-return { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, ACP_TOKEN_KEY, acpApi, acpCancel, acpEventsToMessages, acpModelSupportsLevel, acpOpenStream, acpRespondPermission, acpSend, acpSetMode, acpSetModel, acpTaskIdOf, acpTaskMeta, acpToken, acpUploadAttachment, createAcpTask, formatQuotaSub, isAcpSession, loadAcpSessionData, loadAcpSubagentMessages, loadAcpSubagentsFor, loadAcpTasks, loadQuota, normPath, setAcpToken };
+return { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, ACP_TOKEN_KEY, acpApi, acpCancel, acpEventsToMessages, acpModelSupportsLevel, acpOpenStream, acpRespondPermission, acpSend, acpSetMode, acpSetModel, acpTaskIdOf, acpTaskMeta, acpToken, acpUploadAttachment, buildQuotaCard, createAcpTask, fmtResetIn, formatQuotaSub, isAcpSession, loadAcpSessionData, loadAcpSubagentMessages, loadAcpSubagentsFor, loadAcpTasks, loadQuota, normPath, setAcpToken };
 })();
 
 // === src/features/steps.js ===
@@ -5717,7 +5813,7 @@ const { setNetMode } = __m7;
 const { openSheet } = __m13;
 const { openInfoBox } = __m11;
 const { openFileDrawer, samePath } = __m15;
-const { acpSetModel, acpTaskMeta, formatQuotaSub, isAcpSession, loadQuota } = __m23;
+const { acpSetModel, acpTaskMeta, buildQuotaCard, isAcpSession, loadQuota } = __m23;
 
 function workspaceOf(sessionId) {
   for (const w of state.workspaces) {
@@ -6229,17 +6325,16 @@ function openModelPicker() {
   const isAcp = isAcpSession(state.sessionId);
   const sess = isAcp ? (state.acpSessions || []).find(x => x.sessionId === state.sessionId) : null;
   const isDsh = (sess && sess.acpAgentId === 'dsh') || groups.some(g => (g.models || []).some(m => /^deepseek/i.test(m.name || m.id || '')));
-  const qSub = isAcp ? formatQuotaSub(isDsh ? 'dsh' : 'agy') : '';
+  const headerNode = isAcp
+    ? buildQuotaCard(isDsh ? 'dsh' : 'agy')
+    : (state.quota && state.quota.deepseek && state.quota.deepseek.ok ? buildQuotaCard('dsh') : null);
   const items = [];
   for (const g of groups) {
     for (const m of (g.models || [])) {
       const isCur = !!(cur && cur.provider === g.id && cur.model === m.id);
       const label = m.name || m.id;
-      let channel = g.name || g.id;
-      if (/^DeepSeek Account\//i.test(label)) channel = 'DeepSeek 官网账号';
-      else if (/^DeepSeek\//i.test(label)) channel = 'API Key 计费';
-      else if (isAcp) channel = (m.reasoning && m.reasoning.efforts && m.reasoning.efforts.length) ? '可选思考强度' : '自动调度';
-      const sub = [channel, isCur && cur.reasoningEffort ? cur.reasoningEffort : ''].filter(Boolean).join(' · ');
+      const sub = [!isAcp ? (g.name || g.id) : '', isCur && cur.reasoningEffort ? cur.reasoningEffort : '']
+        .filter(Boolean).join(' · ');
       items.push({
         label,
         sub,
@@ -6249,8 +6344,7 @@ function openModelPicker() {
       });
     }
   }
-  const curLabel = typeof state.model === 'string' ? state.model : (state.model && state.model.model) || '?';
-  openSheet(items, `模型 · ${curLabel}${qSub ? ' · ' + qSub : ''}`);
+  openSheet(items, '选择模型', headerNode);
 }
 
 
@@ -7935,7 +8029,7 @@ const { api } = __m6;
 const { openSheet, sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
 const { createWorkspaceAt, openWorkspacePicker } = __m27;
-const { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, createAcpTask, formatQuotaSub, loadQuota } = __m23;
+const { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, buildQuotaCard, createAcpTask, formatQuotaSub, loadQuota } = __m23;
 const { openSession, refreshAll } = __m31;
 
 function renderNewSession(wrap) {
@@ -7998,14 +8092,13 @@ function renderNewSession(wrap) {
   };
   const modelChip = el('button', { class:'chip2' + (!isNative ? ' on' : ''), title:'选择对话模型', onclick: () => {
     const openDeepSeekModels = () => openSheet([
-      { label:'DSH 原生', sub:'桌面宿主会话 · 默认配置', icon:'⌘', checked: isNative,
+      { label:'DSH 原生', sub:'桌面宿主会话', icon:'⌘', checked: isNative,
         run: () => { state.newModelChoice = { agentId: 'native', modelId: '', effort: '', label: 'DSH 原生' }; render(); } },
-      { label:'DSH (ACP)', sub:'跨模型协作会话 · 可切换 API Key / 账号模型', icon:'⌘', checked: curChoice.agentId === 'dsh',
+      { label:'DSH (ACP)', sub:'跨模型协作会话', icon:'⌘', checked: curChoice.agentId === 'dsh',
         run: () => { state.newModelChoice = { agentId: 'dsh', modelId: '', effort: '', label: 'DSH (ACP)' }; render(); } },
-    ], `DeepSeek 模型 · ${formatQuotaSub('dsh')}`);
+    ], 'DeepSeek', buildQuotaCard('dsh'));
     const openAgyModels = () => openSheet(ACP_PRESET_MODELS.filter(m => m.agentId === 'agy').map(m => ({
       label: m.label,
-      sub: m.hasLevels ? '可选思考强度' : '自动调度',
       icon: '◈',
       checked: curChoice.agentId === 'agy' && curChoice.modelId === m.id,
       run: () => {
@@ -8016,7 +8109,7 @@ function renderNewSession(wrap) {
         }
         pickNewLevel(m);
       },
-    })), `Antigravity 模型 · ${formatQuotaSub('agy')}`);
+    })), 'Gemini / Antigravity', buildQuotaCard('agy'));
     openSheet([
       { label:'DeepSeek (DSH)', sub: formatQuotaSub('dsh'), icon:'⌘', checked: isNative || curChoice.agentId === 'dsh', run: openDeepSeekModels },
       { label:'Gemini / Antigravity', sub: formatQuotaSub('agy'), icon:'◈', checked: curChoice.agentId === 'agy', run: openAgyModels },
