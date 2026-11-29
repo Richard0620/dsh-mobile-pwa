@@ -2,9 +2,9 @@
 
 > **所有会话、子代理都只改这一份。** 开工前先读；完成一项或发版后立刻更新状态，不要另建清单，也不要只把进度写在聊天里。
 >
-> 最后更新：2026-11-25 22:56 · 线上 **v251 / sw v252**（`9461ac6`）
+> 最后更新：2026-11-29 · 线上 **v261 / sw v262**（ACP 统一多模型 + 额度卡片）
 > 本轮新增：用无头浏览器（agent-browser，不碰鼠标）在 430×932 / 320×672、明暗两套主题下走查全站，新增 1.4、2.28–2.34 与 P3 一条；截图在 `_screenshots/qa-20261122/`
-> 代码主目录：`D:\Vibe\PWA\pwa`（master，主会话负责合并与部署）
+> 代码主目录：`D:\Vibe\PWA\pwa`（`main`，主会话负责合并与部署）；**`index.html` 已是构建产物**，改前端要动 `src/` 再 `node scripts/build.mjs`
 
 ---
 
@@ -24,60 +24,41 @@
 | 发版验收 | **小 bug（文案/样式/图标/单点交互修复）不必等验收，改完本地验过就直接 PR→合并→部署**；**功能改造、交互重构、新页面**必须先给用户验收（截图或对比），同意后才发 |
 | **preview 先过独立验证**（2026-11-25 新规） | 上 preview 后**不得直接交给用户**：先由独立子代理在**模拟 iPhone**（390×844 / 430×932、触摸、安全区、键盘态、两套皮肤）跑完验证，报告写 `docs/verify/<项>-preview/`，PASS 后（或 FAIL 修完重验后）才交给用户真机点验。详见 `AGENT-RULES.md` 同名章节 |
 
-### 并行分支分配（2026-11-25 起）
+### 0.5 在办事项台账（**新会话先读这一节**）
 
-| 目录 | 分支 | 干什么 | 状态 |
+> 格式固定四列：**事项 / 相关文件路径 / 当前状态 / 下一步 TODO**。做完或状态变了立刻改这一节，别只写在聊天里。
+> 分支上的文档不合并也能读：`git show <分支>:<路径>`。
+
+| 事项 | 相关文件路径 | 当前状态 | 下一步 TODO |
 |---|---|---|---|
-| `pwa` | `main` | 主会话：合并、部署、改台账 | — |
-| `pwa-e` | `feature/f13-preview-probe` | F13 端口预览可行性验证（只写报告） | ✅ 已交付 `a6e017b` |
-| `pwa-g` | `feature/f8-indexeddb` | F8 缓存迁 IndexedDB（不可见改动） | ✅ 已交付 `860a887`，用户暂缓合并 |
-| `pwa-h` | `feature/f3-f5-designs` | F3/F4/F5 设计稿（只放 `docs/design/`） | ✅ 已交付 `9447db8` + `113e559`（六个取舍已定） |
-| `pwa-j` | `feature/f1-f2-steps-voice` | F1 过程进度 + F2 语音/朗读（已上过 preview 并验证） | 🟡 按用户决策改两处：麦克风双按钮、`turn/start` 清 phase |
-| `pwa-k` | `feature/f3-f4-f5` | F3 入口/面板 + F4 停止交代 + F5 定时任务（单文件，串行三个 commit） | 🟡 开发中 |
+| **F13 端口预览 · 宿主侧** | 分支 `feature/f13-port-preview`（`5e6e943`）；`preview-bundle/`（`index.js`/`patch`/`README`/`test`）；`sw.js` | 代码完成，47 条测试（33 host + 14 sw）通过；**未 rebase 到 v261**，未装进宿主 | ① `git rebase main`（`sw.js` 那 145 行要重新落位）；② 重跑 `node preview-bundle/test/host.mjs` 与 `test/sw.mjs`；③ 装 bundle 后 `curl /api/mobile/v1/preview/health` 应从 401 变 200 |
+| **F13 端口预览 · UI** | 设计稿在分支 `feature/f13-design`（`b8baec5`）：`docs/design/F13-port-preview/index.html` | 设计稿 6 框 + 两张表已出；**等用户拍板 5 个取舍**；未写一行 UI | 拍板后写 `src/features/preview.js` + `src/views/settings.js`，再 `node scripts/build.mjs`（≈500 行） |
+| **F13 端口预览 · 可行性报告** | 分支 `feature/f13-preview-probe`（`a6e017b`）：`docs/design/F13-preview-probe/REPORT.md` | 已交付，结论已进本文 §9.4 | 无（分支即存档，不合并） |
+| **F3/F4/F5 设计稿（留档）** | 分支 `feature/f3-f5-designs`（`113e559`） | 功能 v251 已上线，设计稿只在分支 | 需要时 `git show` 取；不合并 |
+| **Antigravity Remote 菜单项** | 分支 `wip/antigravity-remote`（`b843c79`），实改 `src/views/list.js` | **不能直接合**：它还改了 `index.html`（现在是构建产物）+ 旧版本号 | 丢弃 `index.html`/版本号改动，只保留 list.js 那一行菜单；取新版本号后 `node scripts/build.mjs` |
+| **preview 工具（已入库）** | `preview/deploy-preview.ps1`、`preview/README.md` | 2026-11-29 从 `feature/preview-env` 摘进 main，该分支已删 | 以后发预览：`powershell -File preview/deploy-preview.ps1 -Branch <b> -Repo <worktree> -Slug <s>` |
+| **验证截图归档** | 本地 `D:\Vibe\PWA\_screenshots\archive-20261129\`（**不入库**） | 238 张 `docs/**/*.png` 已从 git 与工作区移除（40MB），`.gitignore` 已加规则 | 以后只提交 `REPORT.md`；截图留在本地目录并在报告里写路径 |
+
+### 0.6 当前 worktree（2026-11-29 清理后）
+
+| 目录 | 分支 | 用途 |
+|---|---|---|
+| `pwa` | `main` | 主分支：合并 + 部署（只有这里能部署线上） |
+| `pwa-e` | `feature/f13-preview-probe` | **agents bridge 运行实体**（开机自启指向它，不要删） |
+| `pwa-l` | `feature/f13-port-preview` | F13 宿主侧 + SW |
+
+> 其余 worktree（`pwa-d/acp/f/g/h/j/k/m/n/p`）已于 2026-11-29 回收；对应分支除 `feature/f3-f5-designs`、`feature/f13-design`、`feature/f13-preview-probe`、`feature/f13-port-preview`、`wip/antigravity-remote` 外都已合并删除。
 
 ---
 
 ## 1. 进度快照
 
+> 完整发布历史（35 条，v81 → v251）已归档到 [`PWA-优化清单-已完成.md`](./PWA-优化清单-已完成.md)，本节只保留**未上线 / 进行中**的版本。要查某个版本的细节去归档里搜。
+
 | 版本 | 内容 | 状态 |
 |---|---|---|
-| **v251 / sw v252** | **F1 过程进度 + F2 语音/朗读 + F3 子代理入口/面板 + F4 停止交代卡 + F5 定时任务 + F8 缓存 v2（IndexedDB，默认开）** | ✅ 已上线（9461ac6，2026-11-25 22:56 部署） |
-| v81 / sw v82 | P0：1.1 推送/客户端角标同公式、1.2 本地已读水位；P1：2.1–2.7 全部 | ✅ 已上线 |
-| v83 / sw v84 | 2.8 全局置顶；2.9 每个工作区默认 5 条 + 显示更多 | ✅ 已上线 |
-| v85 / sw v86 | 1.3 删除桌面两栏，统一手机单栏 | ✅ 已上线 |
-| v87 / sw v88 | 2.8 跟进：文件夹不因全部置顶而消失；2.10 会话列表压成单行标题 | ✅ 已上线 |
-| v89 / sw v90 | 2.8 调整：置顶会话保留在文件夹并排前；顶部置顶区不再重复 📌 | ✅ 已上线 |
-| v91 / sw v92 | 2.11 抽屉内操作立即生效；2.12 聚焦输入框/键盘弹起时对话流贴底 | ✅ 已上线 |
-| v95 / sw v96 | 2.13 会话状态灯（绿/黄/红/蓝）与顶部彩色提醒角标；含并行会话的通知便条修复 | ✅ 已上线 |
-| v98 / sw v99 | 2.14 审批/提问卡提交后平滑收起，页面不再跳（并行会话发布时带上了本修复） | ✅ 已上线 |
-| v99 / sw v100 | 2.4 回退 content-visibility，修进入会话/键盘弹起时对话流高度抖动 | ✅ 已上线 |
-| v103 / sw v104 | 2.15 单段复制（¶ 分段）与代码块右上角复制 | ✅ 已上线 |
-| v107 / sw v108 | 2.16 抽屉底部改为一行图标按钮，通知入口并入设置 | ✅ 已上线 |
-| v111 / sw v112 | 2.17 主题切换、2.18 统计明细、2.19 版本自检/缓存 schema、2.20 preflight/部署护栏/补丁检查；含并行会话的「完成通知总是推送」 | ✅ 已上线 |
-| v113 / sw v114 | 2.21 排队消息默认折叠并移到输入框上方；去掉重复的运行状态 | ✅ 已上线 |
 | v124 / sw v125 | 2.22 界面重做第一步：纸面/碳黑双皮肤 token 层（仅换色，未动布局） | 🔄 分支 feature/ui-paper-carbon |
 | v126 / sw v127 | 2.22 第二步：底部 Tab（会话/文件/设置）、大标题会话列表 + 预览行、设置页 | 🔄 分支 feature/ui-paper-carbon |
-| v127 / sw v128 | 2.22 会话权限切换（工作区写入 / 完全访问），走宿主 /permission 命令 | ✅ 已上线 |
-| v165 / sw v166 | 2.24 消息内多图左右滑、md 文件预览、移除键盘诊断、菜单减负、未读 tag 顺序 | ✅ 已上线 |
-| v173 / sw v174 | 2.25 会话菜单图标补全、取消置顶即时反馈 | ✅ 已上线 |
-| v175 / sw v176 | 2.26 二级页返回按钮左置、文件多选空框可见、抽屉设置入口修正 | ✅ 已上线 |
-| v177 / sw v178 | 2.27 composer 底部按钮垂直对齐（去掉 `.chips` 不对称 padding） | ✅ 已上线 |
-| v182 / sw v183 | 1.4 弹层矮屏可滚动；2.28 模型来源可辨；2.29 图标语义；2.30 sheet 可键盘/Esc；2.31 错误文案；2.32 占位与提示；2.33 皮肤语义；2.34 细节批次；dev-proxy 端口自动探测 | ✅ 已上线（da6bf11，2026-11-22 19:37 部署） |
-| v183 / sw v184 | 修 v182 引入的回归：桌面端把焦点送进弹层第一行，iOS 上 `:focus-visible` 判定成立，弹层一打开第一行就套黑框（看着像被选中） | ✅ 已上线（a54183a，2026-11-22 19:43 部署） |
-| v184 / sw v185 | 2.35 搜索命中高亮 + 空态「清除搜索」 | ✅ 已上线（5258c53，2026-11-22 19:46 部署） |
-| v185 / sw v186 | 4.3 运行状态用时（深度求索中… 1:15），只在看到 turn/start 时计时 | ✅ 已上线（15e907e，2026-11-22 20:05 部署） |
-| v186 / sw v187 | 4.2 视频上传：分片爬到 2MB、大文件提示；实测端到端可用（路径 + 🎬 文件卡） | ✅ 已上线（eb5a64a，2026-11-22 20:15 部署） |
-| v187 / sw v188 | 4.3 文件卡「在 App 内播放 / 保存到手机」（2MiB 分片取回）；附件改落 `<工作区>/_uploads/`，手机能播、agent 能读；认 `@"路径"` 引用 | ✅ 已上线（d8b604f，2026-11-22 20:26 部署） |
-| v188 / sw v189 | 4.2 排队消息改「原地编辑」保附件（宿主 edit 动作），编辑条 + 保存/取消 | ✅ 已上线（2c99279，2026-11-22 20:52 部署） |
-| v189 / sw v190 | 4.3 连接信息补全（中转/局域网/公网/IPv6/实例） | ✅ 已上线（7e30f48，2026-11-22 21:02 部署） |
-| v190 / sw v191 | 4.3 连接信息按新设计规范重做：并入「设置 → 连接」子页，分组卡片 | ✅ 已上线（8c74ec9，2026-11-22 21:20 部署） |
-| v191 / sw v192 | 4.3 统计页：活跃热力图（30 天）+ 最近活跃会话，统计改走设置子页 | ✅ 已上线（a1687f4，2026-11-22 21:31 部署） |
-| v192 / sw v193 | 4.3 设置页：推送/完成提醒开关提到首页 + 真实状态副标题 + 已配对设备数 | ✅ 已上线（c2df66e，2026-11-22 21:43 部署） |
-| v193 / sw v194 | 4.3 新会话页：大输入框 + 工作区/模式 chips，写完直接发第一条 | ✅ 已上线（09079a3，2026-11-22 21:56 部署） |
-| v198 / sw v199 | 文件浏览器「存到手机」（⤓ + 非文本点击即下载，走 /file/read 分片） | ✅ 已上线（24c19d2，2026-11-24 04:20 部署） |
-| v199 / sw v200 | 发送中切换会话串台：send() 捕获 sid，消息/草稿/刷新都绑定原会话 | ✅ 已上线（9f73078） |
-| v200 / sw v201 | 修 v198 的真机问题：面板也加 ⤓、PDF/图片改媒体预览、Blob 补 MIME、iOS 改系统分享保存 | ✅ 已上线（0f5b656，2026-11-24 04:42 部署） |
-| v224 / sw v225 | 查看器跟随皮肤（不再恒深色）+ 媒体铺满剩余高度 + 动作按钮收进右上角 | ✅ 待部署 |
 | v128 / sw v129 | 2.22 第三步：composer 三颗 chip（工作区/模型/推理）+ 圆形发送 | 🔄 分支 feature/ui-paper-carbon |
 
 > 1.1 的**宿主补丁**已于 2026-11-22 随 DSH 重启加载并验收（见第 6 节）。
@@ -544,7 +525,7 @@ node --check $env:TEMP\app.mjs
 
 | 优先级 | 编号 | 优化项 | 现状 | 宿主是否已支持 | 工作量 | 状态 |
 |---|---|---|---|---|---|---|
-| **P0** | **F13** | **端口预览：手机看桌面上起的页面**（= §4.4） | 未开始，方案已定：前缀反代 + ticket | ❌ 需要新路由（挂独立 bundle 还是 patch 插件，见 9.4 的 P0 验证） | 大（分三段） | 🟡 已排期（2026-11-25 用户指定提到 P0） |
+| **P0** | **F13** | **端口预览：手机看桌面上起的页面**（= §4.4） | 验证完成：独立 bundle + SW 补实例头 | ❌ 需要新路由（独立 bundle，不 patch 上游） | 大（分三段） | 🟡 开发中（`pwa-l` 宿主+SW / `pwa-m` 设计稿） |
 | P0 | F1 | 过程进度：待办阶段 + 实时步骤清单 | 只有「深度求索中… 1:15」 | ✅ `todo-phases.js`、`live-steps.js`（`session/live-steps` 帧） | 小 | ✅ 三轮验证通过（`9fd848d`），待合并 |
 | P0 | F2 | 语音输入 + 回复朗读 | 0（`SpeechRecognition` / `speechSynthesis` 均未用） | 不需要（浏览器原生） | 小 | ✅ 三轮验证通过（`9fd848d`），待合并 |
 | P1 | F3 | 子代理目录与面板 | 子代理会话混在列表里当普通会话，无父子关系、无入口、无打断 | ✅ `/subagents`、`/subagents/interrupt` | 中 | ✅ 复验 12 PASS / 0 FAIL（`c7da5e5`），待合并 |
@@ -715,27 +696,8 @@ node --check $env:TEMP\app.mjs
 
 ### P0 · 可用性（先做）
 
-- [x] A1 token 透传：改为 iframe 加载后 postMessage 握手（不进 URL/日志，v15）；agents 页缺 token 时向父页面请求
-- [x] A2 单头部：embed 模式隐藏 iframe 里的「终端」标题与版本号，只留 `对话/终端`、`新会话`
-- [x] A3 按键行只在终端模式显示；chat 模式隐藏 Enter/Esc/Tab/↑/↓/Ctrl-C 那一排
-- [x] A4 键盘适配：`100dvh` + `visualViewport`，键盘弹出时 composer 贴底、聊天区不被遮挡
-- [x] A5 尺寸/间距统一：头部 44px、消息间距 8px、气泡 15px/1.62、左右 12px、安全区适配
-- [x] A6 SSE 流式：bridge 新增 `/dsh/stream?pane=`（NDJSON，fetch 带 Authorization），实时推 `text`/`thinking`/`tool_call`/`tool_result`/`status`/`done`（v17）
-- [x] A7 工具进度：显示「正在执行工具 xxx」、本轮耗时计时（v17）
-- [x] A8 停止本轮：`/dsh/stop` kill 子进程，UI「停止」按钮（v17）
-- [x] A9 复制：每条消息「复制」、代码块「复制」（v17）；整段对话复制并入 B5，长按菜单留 P1
-- [x] A10 busy 状态：发送按钮禁用、可停止、失败可重试（v17）
-- [x] A11 自动滚动：仅当用户已在底部时贴底，上翻查看历史时不打断（v17）
-- [x] A12 iOS 输入框聚焦不缩放：composer 字号改 16px（v18）
-- [x] A13 「新会话」回到启动页：`/dsh/close` 删除会话，重新选 DSH/claude（v18）
-- [x] A14 终端浮层：新增 ☰ 会话 / 📁 文件按钮；iframe 左右边缘滑动转发给 PWA（v18）
-- [x] A15 token 弹窗：空白不再清空、保存前 /health 校验、新增「从 PWA 获取 token」、打开即请求（v18）
-- [x] A16 终端视图：空输出显示「（无输出）」、切到终端立即刷新（v18）
-- [x] A17 底部输入框贴底：键盘关闭后 `kb-open` 残留导致 dock padding 归零；现在只在输入聚焦时成立、padding 不再归零（v129）
-- [x] A18 聊天视图按 `design/ui-v1` Instrument Paper 重做：DSH 标签、纸面气泡、工具卡片、运行行、圆形发送、52px 头部（v19）
-- [x] A19 iOS 输入框辅助栏：composer 改 `contenteditable`（不再出现 ^∨✓ 条），发送后清空/占位恢复；iframe 高度跟随父页 visualViewport，键盘弹起时输入框保持在键盘上方（v20）
-- [x] A20 iframe 内的输入框仍会触发 iOS 辅助栏：PWA 外层接管终端输入（`termcomposer`，`pcomposer=1` 隐藏 iframe composer），发送/停止走 postMessage，浮层高度随键盘（v131）
-- [x] A21 终端会话污染主会话列表：bridge 启动 dsh 时改用独立 `%LOCALAPPDATA%\agents-bridge\dsh-home`（复制 headless profile 与凭据），主 DSH home 不再新增 terminal 会话；旧 sessionId 不存在时自动重试新建（bridge）
+> A1–A21 已全部完成，明细（含每个的验证版本/提交）已归档到 [`PWA-优化清单-已完成.md`](./PWA-优化清单-已完成.md)。
+
 
 ### P1 · 体验补齐
 
@@ -767,25 +729,18 @@ node --check $env:TEMP\app.mjs
 - [ ] C9 长会话虚拟化/折叠
 - [ ] C10 离线队列与失败重发
 - [ ] C11 通知分组/静音时段
+- [ ] C12 **多模型额度面板**：顶部（或用量条旁）显示 `Gemini 5h / weekly` 与 `Claude+GPT 5h / weekly` 的**剩余比例 + 重置倒计时**，不用再翻 `agy` 界面/盲猜。数据源是本机 loopback JSON-RPC（`RetrieveUserQuotaSummary` / `GetUserStatus`，动态端口 + Desktop 需 CSRF），由 bridge 加 `GET /agy/quota` 归一化后透传；**本机 agy/App 不在跑时显示 `—`，禁止用估算值冒充**。调研与实现细节见 `D:\Vibe\研究\多模型额度检测-调研.md`（含 5 种开源实现原理对比）。可升 P1。
 
 ### 技术债
 
+> 已还清的技术债（10 条）已归档到 [`PWA-优化清单-已完成.md`](./PWA-优化清单-已完成.md)，下面只留未还的。
+
 > **技术债预算（2026-11-21 起）**：每个功能 commit 至少附带一项债；没带需在 commit message 里说明原因。未完成债项超过 10 条时，暂停新功能先清债。
 
-- [x] D1 bridge 串行队列与并发限制（DSH_MAX_CONCURRENT=1，v15）
-- [x] D2 `dsh-chat.json` 存储上限与清理（单 pane 保留最近 200 条，v15）
-- [x] D3 token 存储安全：query 传递已移除（postMessage 握手 + no-referrer，v15）；轮换/设备凭据见 D12
 - [ ] D4 SSE 心跳、断线清理、超时
-- [x] D5 子进程超时/取消（5 分钟超时 + `/dsh/stop` kill，v15）
 - [ ] D6 agents 页单文件拆分（当前 ~700 行）
 - [ ] D7 录屏/截图回归：每次 P0 修完补一段手机验证
-- [x] D8 工作区纪律：agents 改动只在 `pwa-e`，`pwa`/master 保持干净（v15）
-- [x] D9 禁止 `commit-tree` 提交（会留下 staged 假象、且曾丢过文件），一律在 worktree 里正常 commit（v15）
-- [x] D10 提交前跑 `agents/smoke.ps1`，防 v14 那种丢端点事故（v15）
-- [x] D11 自启路径耦合：Startup 的 `agents-bridge.lnk` 指向 `pwa-e`，worktree 不能随意删；写进 `agents/README`（v15）
 - [ ] D12 token 轮换与设备级凭据（替代共享 token，P2）
-- [x] D13 token.txt 与 env 不一致导致 smoke 401；`start.ps1` 启动时同步（v15）
-- [x] D14 流事件 backlog 跨轮残留导致重连即 done；每轮开始清空 `dshTurnState.events`（v17）
 
 ### 验收方式
 
