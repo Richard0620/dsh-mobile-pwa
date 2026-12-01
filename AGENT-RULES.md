@@ -334,3 +334,22 @@ $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resol
 2. **验证截图不入库**：只提交 `REPORT.md`；截图留在本地 `D:\Vibe\PWA\_screenshots\<批次>\`，报告里写路径。`.gitignore` 已挡 `docs/**/*.png|jpg`。
 3. **设计稿按需入库**：如果实现工作在同一条分支上做，设计稿就跟着那条分支走；不单独开 docs 分支往 main 合。
 4. **前端改动路径**：`index.html` 是 `src/` 的构建产物 → 改 `src/**` 后跑 `node scripts/build.mjs`，并有 `node scripts/build.mjs --check` 防漂移。不要再直接手改 `index.html`。
+
+## 视觉与交互质感对齐（2026-11-29 用户强调，硬约束）
+
+新页面/新面板**不许自创一套视觉语言**，必须复用现有组件与 token。以下数值取自 `src/styles/`，任何新样式偏离都算不合格：
+
+| 项 | 必须用 |
+|---|---|
+| 圆角 | `--r-card:22px` / `--r-bubble:20px` / 底部 sheet 顶 `28px` / `.ico` 36px 方 11px 圆角 |
+| 颜色 | 只用 token（`--bg/--card/--surface-2/3/--fg/--dim/--line/--line-2/--bubble/--accent/--accent-fg/--ok/--bad/--warn`）；**禁止硬编码 hex**，碳黑皮肤必须单独验一遍 |
+| 阴影 | `--shadow-card` / `--shadow-dock`，不自造 |
+| 按压态 | 行类 `:active{background:var(--bubble)}`；圆形图标 `:active{transform:scale(.90)}`；胶囊 `.96`；过渡 `120–150ms` + `--ease-press`；出现用 `--ease-spring` |
+| 字号 | 只用现有档位：行标题 `14.5px/580`、副标 `12px dim`、正文 `15.5px`、小字 `11.5–12px`；不新增字号 |
+| 触控 | 可点行高 ≥44px；圆钮 36px；间距用 8/12/14 |
+| 安全区 | 底部 `calc(x + var(--safe-b))`、顶部 `var(--safe-t)` |
+| 动效 | 尊重 `prefers-reduced-motion`（`01-tokens.css` 已全局压到 .01ms，别用 JS 动画绕过） |
+| 复用优先 | `openSheet()`、`row()`/`.srow`、`.groupcard`、`.chip`、`.drbtn`、`.ico`、`toast()`；新页面只允许新增"容器/布局"类，不允许重画已有控件 |
+| 禁止 | 自创阴影/渐变、圆角"差不多"、字号随手、hover 态（移动端无）、自定义滚动条 |
+
+设计稿也必须按这套数值画；稿子里的 hex 只作示意，实施时一律走 token。
