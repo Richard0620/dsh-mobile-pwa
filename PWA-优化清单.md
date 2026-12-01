@@ -31,11 +31,12 @@
 
 | 事项 | 相关文件路径 | 当前状态 | 下一步 TODO |
 |---|---|---|---|
-| **F13 端口预览 · 宿主侧** | 分支 `feature/f13-port-preview`（`5e6e943`）；`preview-bundle/`（`index.js`/`patch`/`README`/`test`）；`sw.js` | 代码完成，47 条测试（33 host + 14 sw）通过；**未 rebase 到 v261**，未装进宿主 | ① `git rebase main`（`sw.js` 那 145 行要重新落位）；② 重跑 `node preview-bundle/test/host.mjs` 与 `test/sw.mjs`；③ 装 bundle 后 `curl /api/mobile/v1/preview/health` 应从 401 变 200 |
-| **F13 端口预览 · UI** | 设计稿在分支 `feature/f13-design`（`b8baec5`）：`docs/design/F13-port-preview/index.html` | 设计稿 6 框 + 两张表已出；**等用户拍板 5 个取舍**；未写一行 UI | 拍板后写 `src/features/preview.js` + `src/views/settings.js`，再 `node scripts/build.mjs`（≈500 行） |
+| **F13 端口预览 · 宿主侧** | 分支 `feature/f13-port-preview`（`5e6e943`）；`preview-bundle/`（`index.js`/`patch`/`README`/`test`）；`sw.js` | ✅ 完成：发券 + 只读反代 + `GET /preview/ports` 枚举 + 性能（冷启动 1.4s）；48+15 测试通过；**已装进 profile 并 active**（`include:mobile-port-preview`） | ① `git rebase main`（`sw.js` 那 145 行要重新落位）；② 重跑 `node preview-bundle/test/host.mjs` 与 `test/sw.mjs`；③ 装 bundle 后 `curl /api/mobile/v1/preview/health` 应从 401 变 200 |
+| **F13 端口预览 · UI** | 设计稿在分支 `feature/f13-design`：`docs/design/F13-port-preview/{index,entry-options,entry-tab-option}.html` | **入口已定：列表页 ☰ 菜单**，并附带精简菜单（删 关于/文件/连接信息/终端/通知提醒/推送诊断 六项，保留 7 项 + 新增端口预览）；菜单整理图在做 | ✅ 已实现并上 preview `f13`（`47e4936`）：`src/features/preview.js` 1406 行 + `07-preview.css` 227 行 + 菜单 7 项 + key 图标；`build --check` 与 preflight 通过；**独立验证 16 PASS / 0 FAIL**（`5d3861b`）；真机又暴露架构问题：预览 SW scope 是 `/preview/<slug>/`、iframe 用绝对 `/api/...` 拦不到 → 中转 404；已改为 `<root>__preview/<ticket>/` 由 SW 重写（`32de928` SW+base、`22e3ac5` 前端），已重发 preview `f13`；待用户再点验；取舍进度：入口=☰菜单 ✅、失败态=**停留可重试** ✅、浏览器打开=**删掉**（SW 作用域外必 404，复制地址同样无用）✅、SW 未接管=**自动重试**（准备中→自动 reload 一次→仍失败才给兜底按钮）✅、iframe 外链=**A 相对放行 / 外域询问 / 根路径拦下** ✅；三处决策冲突也全部按建议定：①外链文案区分「在 Safari 打开」且不进圆钮区 ②接受自动 reload（两道闸：只一次 + 仅无 controller） ③准备中超时用独立文案——**所有决策闭环**；菜单定 **7 项**（再删 退出登录），「多模型 Token」图标改用线性 key 图标（现 🔑 无映射、渲染成 emoji）|
 | **F13 端口预览 · 可行性报告** | 分支 `feature/f13-preview-probe`（`a6e017b`）：`docs/design/F13-preview-probe/REPORT.md` | 已交付，结论已进本文 §9.4 | 无（分支即存档，不合并） |
 | **F3/F4/F5 设计稿（留档）** | 分支 `feature/f3-f5-designs`（`113e559`） | 功能 v251 已上线，设计稿只在分支 | 需要时 `git show` 取；不合并 |
 | **Antigravity Remote 菜单项** | 分支 `wip/antigravity-remote`（`b843c79`），实改 `src/views/list.js` | **不能直接合**：它还改了 `index.html`（现在是构建产物）+ 旧版本号 | 丢弃 `index.html`/版本号改动，只保留 list.js 那一行菜单；取新版本号后 `node scripts/build.mjs` |
+| **F14 端口预览 · 写操作/交互** | 本文 §9.6 | 用户 2026-12-01 提出「很多端口需要交互，纯只读不是个事儿」；**未设计** | 先拍板 3 个问题（默认允许写？方法范围？cookie 是否按端口隔离）→ 出设计图（含确认弹层）→ 改 `preview-bundle/index.js` + `src/features/preview.js` |
 | **preview 工具（已入库）** | `preview/deploy-preview.ps1`、`preview/README.md` | 2026-11-29 从 `feature/preview-env` 摘进 main，该分支已删 | 以后发预览：`powershell -File preview/deploy-preview.ps1 -Branch <b> -Repo <worktree> -Slug <s>` |
 | **验证截图归档** | 本地 `D:\Vibe\PWA\_screenshots\archive-20261129\`（**不入库**） | 238 张 `docs/**/*.png` 已从 git 与工作区移除（40MB），`.gitignore` 已加规则 | 以后只提交 `REPORT.md`；截图留在本地目录并在报告里写路径 |
 
@@ -688,6 +689,30 @@ node --check $env:TEMP\app.mjs
 | 静音音频保活、`BGContinuedProcessingTask` | 同上；且我们的 agent 跑在宿主，手机本来就不需要保活，只需要推送 |
 
 ---
+
+
+### 9.6 F14 端口预览的交互（写操作）支持 ⬜ 待设计
+
+> **2026-12-01 用户提出**：「很多端口可能是需要支持交互的，所以纯只读也不是个事儿」。当前实现（`preview-bundle` P1 + 前端）**只放行 GET/HEAD**，POST 直接 405，页面里 toast「预览只支持只读浏览」。
+
+| 项 | 现状 | 要支持的样子 |
+|---|---|---|
+| 表单提交（POST） | 405，前端 toast 拦下 | 真转发（含 body：urlencoded / multipart / json），上游 302 与 Set-Cookie 原样带回 |
+| Cookie / session | 不透传（代理剥了 Cookie） | 透传 Cookie 与 Set-Cookie（Path 重写到 ticket 前缀），否则登录态表单永远失败 |
+| 跳转 | 只透传不跟随 | 上游 302 的 `Location` 重写到票前缀再交给浏览器 |
+| WebSocket（HMR） | 不支持 | 需另开升级通道（中转发 101），成本高，可后置 |
+| 文件上传 | 不支持 | multipart 透传 + 大小上限 |
+| 安全边界 | 只 loopback + 黑名单 + 只读 | **写操作有副作用**：任意已配对设备都能对本机服务发写请求；需定「默认允许写 / 每次确认 / 只对常见 dev 端口放开」 |
+
+**待用户拍板的三个问题**：
+
+1. 写操作**默认允许**，还是每次弹一次「这个页面要提交数据，允许吗」（每端口一次、记忆 10 分钟）？
+2. 方法范围：只 `POST`，还是 `PUT/PATCH/DELETE` 也放？
+3. Cookie 透传要不要**按端口隔离**（同一浏览器里两个 dev server 的 cookie 不能串）？
+
+**落点与成本**：`preview-bundle/index.js`（方法白名单 → 请求体流式转发 + Set-Cookie 重写）、`src/features/preview.js`（去掉 405 toast、加确认 sheet）、`sw.js` 无需改。估 **200–300 行 + 测试**，且**先出设计图**（含确认弹层）再动代码。
+
+**相关文件**：`preview-bundle/index.js`（`allowMethods` / 405 分支）、`src/features/preview.js`（提交拦截 toast）、`docs/design/F13-port-preview/flow-final.html`（需补一帧）
 
 ## 终端 / DSH 对话优化（agents 页面 · feature/agents-dsh-chat）
 
