@@ -165,7 +165,7 @@
   .knob{width:36px;height:36px;border-radius:11px;background:var(--card);border:1px solid var(--line);
     box-shadow:var(--shadow-card);color:var(--fg);display:grid;place-items:center;position:relative;
     transition:transform 120ms var(--ease-press),background-color 140ms ease}
-  .knob::after{content:"";position:absolute;inset:-4px}   /* 触控 44×44，视觉仍是 36 */
+  .knob::after{content:"";position:absolute;inset:-5px}   /* 触控 44×44，视觉仍是 36 */
   .knob:active{transform:scale(.90);background:var(--bubble)}
   .knob svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;
     stroke-linecap:round;stroke-linejoin:round}

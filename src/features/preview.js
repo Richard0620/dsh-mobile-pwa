@@ -434,7 +434,7 @@ function portsPage(p) {
   if (hasList) {
     const card = el('div', { class:'groupcard' });
     for (const it of rows) {
-      card.append(el('button', { class:'srow pvsrow', type:'button', onclick: () => startPrepare(Number(it.port)) },
+      card.append(el('button', { class:'srow pvsrow', type:'button', onclick: () => prepare(Number(it.port)) },
         el('div', { class:'st' },
           el('b', { class:'mono', text: portLabel(it) }),
           it.title ? el('span', { text: String(it.title) }) : null),
@@ -568,7 +568,7 @@ function manualCard(p, recents) {
   function doOpen() {
     const n = Number(String(inp.value || '').replace(/\D/g, ''));
     if (!portOk(n)) { toast('端口号不对'); inp.focus({ preventScroll:true }); return; }
-    startPrepare(n);
+    prepare(n);
   }
   function syncOpen() {
     const clean = String(inp.value || '').replace(/\D/g, '').slice(0, 5);
