@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "端口预览",
+    "description": "DSH Mobile PWA 的宿主侧环回反代：用一张 60 秒、绑定端口的 ticket，把 127.0.0.1:<port> 上的 dev server 放进同源 iframe；并能列出本机当前在提供 HTTP 的端口。需要 Service Worker 补 x-dsh-instance 才能穿过中转。"
+  }
+}

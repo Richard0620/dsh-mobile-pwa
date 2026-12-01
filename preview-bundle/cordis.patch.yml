@@ -1,0 +1,8 @@
+- insert:
+    - id: mobile-port-preview
+      name: dsh-mobile-port-preview
+      config:
+        # 发 ticket 前用客户端凭据向本机回环 /api/mobile/v1/sessions 问一次。
+        # 中转不校验凭据（REPORT E3），关掉它等于把「打开本机任意非黑名单端口」暴露给
+        # 任何知道实例号的人。本地手工验证可临时改 false。
+        requireCredential: true

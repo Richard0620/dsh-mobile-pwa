@@ -1,0 +1,237 @@
+  /* ================================================================
+     F13 端口预览（07）
+     设计：docs/design/F13-port-preview/flow-final.html（v3）
+     规则：只用 01-tokens.css 里的 token，不硬编码色值；
+           按压态沿用 .ico / .srow / .btn 的既有规则，不另造一套；
+           新样式只覆盖「预览容器 / iframe / 两颗圆钮 / 黄条 / 手动输入区」。
+     ================================================================ */
+
+  /* ---------- 预览根容器（.app 下铺满；预览态不挂 tabbar） ---------- */
+  .pv{flex:1;min-height:0;display:flex;flex-direction:column;position:relative;background:var(--bg)}
+  .pv .hero{flex:none}
+  /* 返回键视觉仍是 36（= .ico），点按区补到 44 */
+  .pv .hero .ico{position:relative}
+  .pv .hero .ico::after{content:"";position:absolute;inset:-4px}
+
+  /* ---------- 端口页主体 ---------- */
+  .pvbody{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;
+    padding:6px 16px calc(10px + var(--safe-b));display:flex;flex-direction:column}
+  .pvlisth{flex:none;display:flex;align-items:baseline;justify-content:space-between;gap:8px;
+    padding:2px 2px 9px}
+  .pvlisth b{font:650 11px/1 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.05em;
+    text-transform:uppercase;color:var(--dim)}
+  .pvlisth span{font:10px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dim);opacity:.9}
+  /* 端口行就是 .srow（12.5·14 / 14.5·580 / 140ms 按压），只把前缀换成等宽 */
+  .pvsrow .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.01em}
+  .pvsrow .schev{font-size:15px;line-height:1}
+
+  /* 扫描中 */
+  .pvscan{flex:none;display:flex;align-items:center;gap:6px;padding:1px 4px 9px;font-size:11px;color:var(--dim)}
+  .pvscan .d{width:5px;height:5px;border-radius:50%;background:var(--warn);flex:none}
+  .pvsk{display:flex;flex-direction:column;gap:6px}
+  .pvsk .r{display:flex;align-items:center;gap:10px;padding:13px 12px;border-radius:14px;
+    background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow-card)}
+  .pvsk .b{height:10px;border-radius:5px;background:var(--surface-2)}
+  .pvsk .b.p{width:30px;flex:none}
+  .pvsk .b.t{flex:1}
+
+  /* 没结果（真的没有服务，不是读不到） */
+  .pvzero{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    text-align:center;padding:12px 24px 24px}
+  .pvzero .pic{width:52px;height:52px;border-radius:18px;background:var(--bubble);color:var(--dim);
+    display:grid;place-items:center;margin-bottom:13px}
+  .pvzero .pic svg{width:23px;height:23px;stroke:currentColor;fill:none;stroke-width:1.6;
+    stroke-linecap:round;stroke-linejoin:round}
+  .pvzero h3{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em}
+  .pvzero p{margin:7px 0 0;font-size:11.5px;color:var(--dim);line-height:1.65}
+  .pvzero code{display:inline-block;margin-top:10px;font:10.5px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;
+    background:var(--bubble);border-radius:9px;padding:6px 10px;color:var(--fg)}
+  .pvzero .btn{width:auto;flex:none;margin-top:14px;padding:10px 18px;border-radius:999px;font-size:12.5px}
+
+  /* 枚举失败（读不到 ≠ 没有服务）：一句灰字 + 重试，不画空态插画、不给 python 例子 */
+  .pvenum{flex:none;display:flex;gap:9px;align-items:flex-start;background:var(--bubble);
+    border:1px solid var(--line);border-radius:14px;padding:11px 12px;font-size:11.5px;
+    line-height:1.6;color:var(--dim)}
+  .pvenum .w{flex:none;color:var(--warn);font-weight:700;font-size:12px;line-height:1.5}
+  .pvenum b{color:var(--fg);font-weight:600}
+  .pvenum .pvwhy{display:block;margin-top:4px;font:10px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;
+    opacity:.85;word-break:break-word}
+
+  /* 底部折叠区（找不到？手动输入 / 最近用过） */
+  .pvmore{flex:none;margin-top:auto;border:1px solid var(--line);border-radius:14px;overflow:hidden;
+    background:var(--card);box-shadow:var(--shadow-card)}
+  .pvcollapse{margin-top:10px}
+  .pvmore .mr{display:flex;align-items:center;gap:8px;padding:11px 14px;width:100%;background:none;
+    border:0;border-bottom:1px solid var(--line);font-size:12.5px;color:var(--dim);text-align:left;
+    font-family:inherit;min-height:44px;transition:background-color 140ms ease}
+  .pvmore .mr:last-child{border-bottom:0}
+  .pvmore .mr:active{background:var(--bubble)}
+  .pvmore .mr .g{flex:none;display:grid;place-items:center;color:var(--dim);opacity:.75}
+  .pvmore .mr .g svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.6;
+    stroke-linecap:round;stroke-linejoin:round}
+  .pvmore .mr .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pvmore .mr .t b{color:var(--fg);font-weight:600}
+  .pvmore .mr .sv{flex:none;font:12px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dim)}
+  .pvmore .mr .chev{flex:none;color:var(--dim);opacity:.6;font-size:14px;line-height:1}
+
+  /* 手动兜底：卡片 22（--r-card）+ 灰前缀 + 大号端口 + 常用 chips + 最近用过 */
+  .pvcard{border:1px solid var(--line);background:var(--card);border-radius:var(--r-card);
+    padding:13px 14px;box-shadow:var(--shadow-card)}
+  .pvcard .lab{font:10px/1 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.1em;
+    text-transform:uppercase;color:var(--dim)}
+  .pvline{display:flex;align-items:baseline;margin-top:10px}
+  .pvline .host,.pvline .colon{font:14px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dim)}
+  .pvline .colon{margin:0 3px 0 1px}
+  .pvline .pvnum{flex:1;min-width:0;width:auto;font:600 30px/1.1 ui-monospace,SFMono-Regular,Consolas,monospace;
+    letter-spacing:.03em;color:var(--fg);padding:0;border:0;background:transparent;outline:none}
+  .pvline .pvnum::placeholder{color:var(--surface-3);opacity:1}
+  .pvcard .hint{display:flex;align-items:center;gap:6px;margin-top:11px;
+    font:10px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dim)}
+  .pvkbd{border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:9.5px}
+  .pvslabel{font:650 11px/1 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.05em;
+    text-transform:uppercase;color:var(--dim);padding:16px 6px 6px;
+    display:flex;justify-content:space-between;align-items:baseline}
+  .pvchips{display:flex;gap:7px;flex-wrap:wrap;padding:0 2px}
+  .pvchip{font:11.5px ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--card);
+    border:1px solid var(--line);border-radius:999px;padding:6px 11px;color:var(--accent-2);
+    transition:transform 120ms var(--ease-press),background-color 140ms ease}
+  .pvchip:active{transform:scale(.94);background:var(--bubble)}
+  .pvchip.on{border-color:var(--accent);color:var(--fg);background:var(--bubble)}
+  .pvrec{background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;
+    box-shadow:var(--shadow-card)}
+  .pvrec .r{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line);
+    min-height:44px}
+  .pvrec .r:last-child{border-bottom:0}
+  .pvrec .n{flex:none;width:46px;font:12px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--fg)}
+  .pvrec .w{flex:1;font:10px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dim)}
+  .pvrec .x{flex:none;width:26px;height:26px;border-radius:50%;display:grid;place-items:center;
+    font-size:11px;color:var(--dim);border:1px solid var(--line);position:relative}
+  .pvrec .x::after{content:"";position:absolute;inset:-9px}
+  .pvacts{display:flex;gap:8px;margin-top:11px}
+  .pvacts .btn{flex:1}
+  .pvacts .btn[disabled]{opacity:.45}
+  .pvopenact{margin-top:14px}
+  .pvsafe{margin-top:auto;padding:18px 8px 0;text-align:center;font-size:10.5px;line-height:1.6;color:var(--dim)}
+  .pvsafe b{color:var(--accent-2);font-weight:600}
+
+  /* ---------- 准备中（SW 闸：无按钮，自动重试） ---------- */
+  .pvprep{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    text-align:center;padding:0 30px 40px}
+  .pvspin{width:34px;height:34px;border-radius:50%;border:2px solid var(--line);
+    border-top-color:var(--accent);margin-bottom:16px;animation:pvspin 900ms linear infinite}
+  @keyframes pvspin{to{transform:rotate(360deg)}}
+  .pvprep h3{margin:0;font-size:15.5px;font-weight:650}
+  .pvprep p{margin:7px 0 0;font-size:12px;color:var(--dim);line-height:1.65}
+  .pvsteps{display:flex;gap:6px;margin-top:18px;align-items:center}
+  .pvsteps i{display:block;width:26px;height:2px;border-radius:2px;background:var(--line)}
+  .pvsteps i.on{background:var(--accent)}
+  .pvsteps span{margin-left:6px;font:10px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dim)}
+
+  /* ---------- 加载页面内容（细条 + 停止，不做假百分比） ---------- */
+  .pvloading{flex:1;display:flex;flex-direction:column;min-height:0}
+  .pvbar{flex:none;height:2px;background:var(--line);position:relative;overflow:hidden}
+  .pvbar i{position:absolute;top:0;height:100%;border-radius:2px;background:var(--accent)}
+  .pvbar i.a{left:0;width:24%;animation:pvslide 1200ms var(--ease-spring) infinite}
+  .pvbar i.b{left:29%;width:7%;opacity:.45;animation:pvslide 1200ms var(--ease-spring) infinite 140ms}
+  @keyframes pvslide{from{transform:translateX(-120%)}to{transform:translateX(580%)}}
+  .pvhead{flex:none;display:flex;align-items:center;gap:8px;padding:11px 16px}
+  .pvhead .d{width:6px;height:6px;border-radius:50%;background:var(--warn);flex:none}
+  .pvhead .t{flex:1;min-width:0;font:11px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dim);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pvhead .t b{color:var(--fg);font-weight:600}
+  .pvhead .pvstop{flex:none;font-size:11.5px;font-weight:600;color:var(--fg);border:1px solid var(--line);
+    border-radius:999px;padding:6px 12px;background:var(--card);min-height:32px;
+    transition:transform 120ms var(--ease-press),background-color 140ms ease}
+  .pvhead .pvstop:active{transform:scale(.94);background:var(--bubble)}
+  .pvblank{flex:1;position:relative;display:grid;place-items:center;overflow:hidden;
+    background:color-mix(in srgb,var(--card) 72%,var(--bg));border-top:1px solid var(--line)}
+  .pvwait{text-align:center;padding:0 34px}
+  .pvwait b{display:block;font-size:13px;font-weight:600}
+  .pvwait span{display:block;font:10.5px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;
+    color:var(--dim);margin-top:5px}
+
+  /* ---------- 成功态：iframe inset 0 + 两颗 36×36 / r11 圆钮 ---------- */
+  .pvstage{position:absolute;inset:0;display:flex;flex-direction:column;overflow:hidden;background:var(--bg)}
+  .pvframe{position:relative;flex:1;min-height:0;overflow:hidden;background:var(--card)}
+  .pvf{display:block;width:100%;height:100%;border:0;background:var(--card)}
+  .pvveil{position:absolute;inset:0;z-index:4;background:var(--bg);display:flex;flex-direction:column;
+    align-items:center;justify-content:center;transition:opacity 180ms ease}
+  .pvveil .pvbar{position:absolute;top:0;left:0;right:0}
+  .pvveil.off{opacity:0;pointer-events:none}
+  .pvctl{position:absolute;top:calc(10px + var(--safe-t));right:calc(12px + env(safe-area-inset-right, 0px));
+    z-index:6;display:flex;flex-direction:column;align-items:flex-end;gap:8px}
+  .pvstage.warned .pvctl{top:calc(48px + var(--safe-t))}
+  /* 常驻返回钮：左上角，规格与 .knob 一致（36×36 / r11 / shadow-card / scale(.90) 按压） */
+  .pvback{position:absolute;top:calc(10px + var(--safe-t));left:calc(12px + env(safe-area-inset-left, 0px));
+  z-index:6}
+  .pvstage.warned .pvback{top:calc(48px + var(--safe-t))}
+  .pvback .knob{color:var(--dim)}
+  /* 圆钮 = .ico 规格：36×36 / r11 / shadow-card；按压与 .ico 同一条规则 */
+  .knob{width:36px;height:36px;border-radius:11px;background:var(--card);border:1px solid var(--line);
+    box-shadow:var(--shadow-card);color:var(--fg);display:grid;place-items:center;position:relative;
+    transition:transform 120ms var(--ease-press),background-color 140ms ease}
+  .knob::after{content:"";position:absolute;inset:-5px}   /* 触控 44×44，视觉仍是 36 */
+  .knob:active{transform:scale(.90);background:var(--bubble)}
+  .knob svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round}
+  .knob.bad{color:var(--bad)}
+  .pvgest{position:absolute;left:16px;bottom:calc(30px + var(--safe-b));z-index:5;
+    display:inline-flex;align-items:center;padding:8px 13px;border-radius:999px;font-size:11px;
+    color:var(--bg);background:color-mix(in srgb,var(--fg) 78%,transparent);
+    -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+    opacity:0;transform:translateY(8px);transition:opacity 180ms ease,transform 180ms ease;
+    pointer-events:none;white-space:nowrap}
+  .pvgest.on{opacity:1;transform:none}
+  .pvedge{position:absolute;left:0;top:0;bottom:0;width:24px;z-index:4}
+
+  /* 资源 404 黄条 + 诊断卡（最多 3 条失败请求） */
+  .pvwarn{display:none;flex:none;gap:9px;align-items:flex-start;
+    padding:calc(9px + var(--safe-t)) 14px 9px;font-size:11.5px;line-height:1.55;color:var(--fg);
+    background:color-mix(in srgb,var(--warn) 11%,var(--card));
+    border-bottom:1px solid color-mix(in srgb,var(--warn) 24%,var(--line));z-index:3}
+  .pvwarn.on{display:flex}
+  .pvwarn .w{flex:none;color:var(--warn);font-weight:700}
+  .pvwarn b{font-weight:600}
+  .pvwarn .x{margin-left:auto;flex:none;color:var(--dim);font-size:11px;padding-left:6px;position:relative}
+  .pvwarn .x::after{content:"";position:absolute;inset:-12px -10px}
+  .pvdiag{position:absolute;left:14px;right:14px;bottom:calc(14px + var(--safe-b));z-index:5;
+    display:none;border:1px solid var(--line);border-radius:18px;background:var(--card);
+    padding:11px 12px;box-shadow:var(--shadow-card)}
+  .pvdiag.on{display:block}
+  .pvdiag .dt{font:9.5px/1 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.1em;
+    text-transform:uppercase;color:var(--dim);margin-bottom:7px}
+  .pvdiag .dg{display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--line);
+    font:10.5px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--accent-2)}
+  .pvdiag .dg:last-child{border-bottom:0}
+  .pvdiag .dg .u{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pvdiag .dg .c{flex:none;color:var(--bad);font-weight:600}
+
+  /* ---------- 失败页（同一容器四种 + 票 / 网络 / SW 兜底） ---------- */
+  .pvfail{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    padding:0 26px 34px;text-align:center}
+  .pvbadge{width:58px;height:58px;border-radius:18px;display:grid;place-items:center;font-size:23px;
+    font-weight:600;color:var(--bad);background:color-mix(in srgb,var(--bad) 11%,transparent);
+    border:1px solid color-mix(in srgb,var(--bad) 26%,transparent)}
+  .pvfail h2{margin:16px 0 0;font-size:17px;font-weight:650;letter-spacing:-.2px}
+  .pvfail .why{margin:8px 0 0;font:10.5px/1.75 ui-monospace,SFMono-Regular,Consolas,monospace;
+    color:var(--dim);white-space:pre-line}
+  .pvfail .pvacts{width:100%;margin-top:20px}
+  .pvfail .foot{margin-top:14px;font-size:11.5px;color:var(--dim);line-height:1.6;white-space:pre-line}
+
+  /* ---------- 外链询问 sheet（复用 .mask / .sheet / .btn） ---------- */
+  .pvleavetitle{font-size:16px;font-weight:650;letter-spacing:-.2px;padding:0 4px}
+  .asksub{font-size:12px;color:var(--dim);padding:7px 4px 12px;line-height:1.6}
+  .askacts{display:flex;gap:10px;padding:2px 0 6px}
+  .askacts .btn{flex:1;font-size:13.5px;padding:11px}
+
+  /* 减弱动态效果：细条 / 转圈都停下（01 已有全局兜底，这里只补关键动画） */
+  @media (prefers-reduced-motion: reduce){
+    .pvspin,.pvbar i{animation:none}
+    .pvbar i.a{width:60%;opacity:.5}
+    .pvbar i.b{display:none}
+  }
+/* 降噪提示：一行可点的灰字，把隐藏的内部服务展开/收起（默认藏在列表下面） */
+.pvnoise{display:block;width:100%;margin:10px 0 0;padding:11px 12px;border:0;border-radius:var(--r-bubble);
+  background:transparent;color:var(--dim);font:inherit;font-size:12px;line-height:1.4;text-align:center;
+  cursor:pointer;transition:background-color 140ms ease}
+.pvnoise:active{background:var(--bubble)}

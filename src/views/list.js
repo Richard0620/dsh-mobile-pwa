@@ -3,18 +3,16 @@ import { LS } from '../core/config.js';
 import { state } from '../core/state.js';
 import { el } from '../core/dom.js';
 import { fmtTime, plain } from '../core/format.js';
-import { clearLocalCaches } from '../core/cache.js';
 import { DOT_CLASS, STATE_LABEL, isUnread, sessionState } from '../core/badge.js';
 import { installPullToRefresh } from '../core/gestures.js';
 import { openSheet, sheetIconSVG } from '../components/sheet.js';
 import { NAV_ICONS, connPill } from '../components/chrome.js';
-import { openFileDrawer } from '../components/file-drawer.js';
-import { openPushDiag, openPushSettings } from '../features/push.js';
 import { buildSearchResults, hlText } from '../features/search.js';
-import { loadTermAgents, renderTerminalTab, termAgents, termToken } from '../features/terminal.js';
+import { loadTermAgents, renderTerminalTab, termAgents } from '../features/terminal.js';
 import { acpToken, loadAcpTasks, normPath, setAcpToken } from '../features/acp.js';
+import { openPortPreview } from '../features/preview.js';
 import { toast } from '../core/toast.js';
-import { loadArchived, newWorkspace, openAbout, openConnInfo, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } from '../features/session-actions.js';
+import { loadArchived, newWorkspace, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } from '../features/session-actions.js';
 import { openSession, refreshAll } from '../features/sync.js';
 
 function renderList(wrap, opts = {}) {
@@ -26,10 +24,8 @@ function renderList(wrap, opts = {}) {
   const menu = el('button', { class:'ico', text:'☰', 'data-bell':'', onclick: () => openSheet([
     { label:'刷新', icon:'⟳', run: () => refreshAll(true) },
     { label:'新建工作区…', icon:'📁', run: newWorkspace },
-    { label:'文件', icon:'📂', run: () => openFileDrawer(state.sessionCwd || '') },
-    { label:'连接信息', icon:'⏱', run: openConnInfo },
     { label:'统计', icon:'📊', run: openStats },
-    { label:'终端', icon:'⌘', run: () => { location.href = '/agents/'; } },
+    { label:'端口预览', icon:'⌘', run: () => openPortPreview() },
     { label:'多模型 Token', icon:'🔑', run: () => {
       const next = prompt('输入 WebAgent Token（wat_...），留空清除', acpToken());
       if (next === null) return;
@@ -38,12 +34,8 @@ function renderList(wrap, opts = {}) {
       if (next.trim()) loadAcpTasks().then(render);
       else { state.acpSessions = []; render(); }
     } },
-    { label:'关于', icon:'ⓘ', run: openAbout },
-    { label:'通知提醒', icon:'🔔', run: openPushSettings },
-    { label:'推送诊断', icon:'🩺', run: openPushDiag },
     { label:'重新加载', icon:'↻', run: reloadApp },
     { label:'恢复链接', icon:'🔗', run: openRecovery },
-    { label:'退出登录', icon:'⏏', run: () => { clearLocalCaches(); state.token=''; state.view='list'; render(); } },
   ]) });
   const plus = el('button', { class:'ico', text:'＋', onclick: openNewSessionSheet });
   if (!opts.noHeader) {
