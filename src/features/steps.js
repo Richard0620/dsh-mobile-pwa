@@ -281,6 +281,14 @@ function paintProg(force = false) {
   strip.replaceChildren();
   if (mode === 'offline') {
     strip.append(el('div', { class:'row' }, el('span', { class:'cur', text:'实时连接断开，重连中…' })));
+  } else if (mode === 'run' && state.termPane) {
+    // 终端会话没有宿主的步骤投影：只报运行中 + 停止按钮，不画假的 N 步
+    strip.append(el('div', { class:'row' },
+      el('span', { class:'pdot' }),
+      el('span', { class:'ltext', 'aria-live':'polite' },
+        el('b', { text:'运行中' }),
+        el('span', { class:'cur', text: state.termPane.title || '终端' })),
+      el('span', { class:'t', text: progElapsed() })));
   } else if (mode === 'run') {
     const label = total ? `第 ${idx || 1}/${total} 步` : `已跑 ${state.steps.length} 步`;
     const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : (isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…'));

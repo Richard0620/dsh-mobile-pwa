@@ -6,6 +6,7 @@ import { toast } from '../core/toast.js';
 import { openSheet } from '../components/sheet.js';
 import { openDrawer } from '../components/drawer.js';
 import { openFileDrawer } from '../components/file-drawer.js';
+import { openTerminalSession } from './terminal-session.js';
 
 const termAgents = { items: [], at: 0, loading: false, authErr: false };
 
@@ -89,7 +90,14 @@ async function createTerminalTab(cwd, startKind = '') {
     termAgents.at = 0;
     loadTermAgents();
     document.querySelectorAll('.termoverlay').forEach((n) => n.remove());
-    if (j.paneId) openTerminal(j.paneId, cwd);
+    if (j.paneId) {
+      // 新建后直接进统一 Chat 视图；原始终端留在顶栏「终端」按钮里
+      const kind = startKind === 'agy' ? 'gemini' : (startKind || '');
+      const title = startKind
+        ? (labelMap[startKind] || startKind)
+        : (String(cwd || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || '终端');
+      openTerminalSession(j.paneId, { paneId: j.paneId, kind, title, cwd: cwd || '', status: 'idle' });
+    }
   } catch (e) { toast('\u521B\u5EFA\u5931\u8D25\uFF1A' + (e.message || e)); }
 }
 
@@ -130,7 +138,7 @@ function appendTermGroup(main) {
   if (!closed) {
     if (!items.length) box.append(el('div', { class: 'empty', text: '\u6CA1\u6709\u7EC8\u7AEF' }));
     for (const it of items) {
-      box.append(el('div', { class: 'row', onclick: () => openTerminal(it.paneId, it.cwd) },
+      box.append(el('div', { class: 'row', onclick: () => openTerminalSession(it.paneId, it) },
         el('span', { class: 'dot' + (it.status === 'working' ? ' run' : '') }),
         el('div', { class: 'body' },
           el('div', { class: 't' },
@@ -222,7 +230,7 @@ function renderTerminalTab(main) {
     for (const it of list) {
       const stTxt = it.status === 'working' ? '运行中' : it.status === 'blocked' ? '等你确认' : '空闲';
       const dotCls = 'dot' + (it.status === 'working' ? ' run' : it.status === 'blocked' ? ' pending' : '');
-      main.append(el('div', { class:'row', onclick: () => openTerminal(it.paneId, it.cwd) },
+      main.append(el('div', { class:'row', onclick: () => openTerminalSession(it.paneId, it) },
         el('span', { class: dotCls }),
         el('div', { class:'body' },
           el('div', { class:'t' },
@@ -256,7 +264,8 @@ async function closeTerminal(it) {
     loadTermAgents();
   } catch (e) { toast('\u5173\u95ED\u5931\u8D25\uFF1A' + (e.message || e)); }
 }
-function openTerminal(paneId, cwdHint) {
+function openTerminal(paneId, cwdHint, opts) {
+  const rawOnly = !!(opts && opts.rawOnly);
   const known = (termAgents.items || []).find((x) => x.paneId === paneId);
   const mask = el('div', { class: 'termoverlay' });
   // 记下当前 pane 的 cwd：顶栏 📁 和 iframe 左滑都优先用它，取不到才回退会话目录
@@ -270,7 +279,8 @@ function openTerminal(paneId, cwdHint) {
     el('button', { class: 'ico', text: '\uD83D\uDCC1', title: '\u6587\u4EF6', onclick: () => openFileDrawer(activeCwd()) }),
     el('span', { style: 'flex:1' }),
     el('button', { class: 'ico', text: '\u2715', onclick: () => mask.remove() }));
-  const frame = el('iframe', { class: 'termframe', src: '/agents/?embed=1&pcomposer=1&pane=' + encodeURIComponent(paneId || '') + '&v=' + encodeURIComponent(APP_VERSION) });
+  // rawOnly：从 Chat 顶栏的「终端」逃生口进来，强制 Iframe 以原始终端视图打开
+  const frame = el('iframe', { class: 'termframe', src: '/agents/?embed=1&pcomposer=1&pane=' + encodeURIComponent(paneId || '') + '&v=' + encodeURIComponent(APP_VERSION) + (rawOnly ? '&view=term' : '') });
   const tta = el('div', { class: 'tta', contenteditable: 'true' });
   tta.setAttribute('data-ph', '\u7EE7\u7EED\u8FFD\u95EE\uFF0CEnter \u53D1\u9001');
   const post = (m) => { try { frame.contentWindow.postMessage(m, location.origin); } catch {} };

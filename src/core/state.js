@@ -29,6 +29,8 @@ const state = {
   workspaces: [],
   sessionId: null,
   sessionTitle: '',
+  // 终端会话：null = 普通宿主/ACP Chat；非空 = 当前 pane 的统一 Chat 视图
+  termPane: null,
   messages: [],
   lastSeq: 0,
   live: null,

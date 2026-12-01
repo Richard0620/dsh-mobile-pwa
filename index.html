@@ -1535,6 +1535,8 @@ const state = {
   workspaces: [],
   sessionId: null,
   sessionTitle: '',
+  // 终端会话：null = 普通宿主/ACP Chat；非空 = 当前 pane 的统一 Chat 视图
+  termPane: null,
   messages: [],
   lastSeq: 0,
   live: null,
@@ -2449,7 +2451,7 @@ async function applyNetMode({ silent = false } = {}) {
   try { state.device?.close(); } catch {}
   subscribeDevice();
   refreshAll(true);
-  if (state.view === 'session') loadMessages();
+  if (state.view === 'session' && !state.termPane) loadMessages();
   return r;
 }
 
@@ -4598,8 +4600,581 @@ async function hydrateAttachments(rootEl) {
 return { downloadHostFile, hydrateAttachments, openFileCard, openHostPath, splitAttachmentNotes, uploadFile };
 })();
 
-// === src/features/terminal.js ===
+// === src/features/terminal-session.js ===
 const __m21 = (() => {
+const { paint, render } = __m0;
+const { state, ui } = __m2;
+const { toast } = __m4;
+
+// 终端会话适配层：把 /agents/* 的 pane 数据接进主 PWA 的 Chat 视图。
+// 这里只依赖 core（bus/state/toast），不反向依赖 views/session 或 features/terminal，
+// 避免 session.js ↔ terminal.js ↔ 本文件形成导入环。
+
+const TERM = {
+  gen: 0,
+  streamCtrl: null,     // /agents/dsh/stream 的 AbortController
+  poll: null,           // 非 DSH：/chat + /snapshot 2s 轮询
+  statusPoll: null,     // DSH：/snapshot 2.5s 轮询
+  dshBase: [],          // DSH 持久消息（不含流式中的那条）
+  live: null,           // DSH 本轮流式消息 { text, tools }
+  localSent: [],        // 非 DSH 已发出但还没进 transcript 的消息
+  target: '',           // /agents/prompt 需要的 agent name
+  refresh: null,        // 手动刷新当前会话
+  lastSendAt: 0,
+};
+
+function termToken() {
+  try { return localStorage.getItem('bridge_token') || ''; } catch { return ''; }
+}
+
+function headersFor(hasBody) {
+  const tk = termToken();
+  const h = {};
+  if (hasBody) h['content-type'] = 'application/json';
+  if (tk) h.Authorization = 'Bearer ' + tk;
+  return h;
+}
+
+async function fetchJson(path, opts = {}) {
+  const body = opts.body;
+  const r = await fetch(path, {
+    method: opts.method || 'GET',
+    headers: { ...headersFor(!!body), ...(opts.headers || {}) },
+    body,
+    cache: 'no-store',
+  });
+  const text = await r.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch {}
+  if (!r.ok) {
+    const raw = data && data.error;
+    const msg = (typeof raw === 'string' ? raw : (raw && raw.message)) || ('HTTP ' + r.status);
+    const e = new Error(msg);
+    e.status = r.status;
+    throw e;
+  }
+  return data;
+}
+
+function isTerminalSession() {
+  return Boolean(state.termPane);
+}
+
+function setBusy(on) {
+  const next = !!on;
+  if (next && !state.busy) state.busySince = Date.now();
+  if (!next) state.busySince = 0;
+  state.busy = next;
+}
+
+function normStatus(v) {
+  const s = String(v || '').toLowerCase();
+  if (s === 'working' || s === 'blocked') return s;
+  return 'idle';
+}
+
+function readSnapshot(j, pane) {
+  const snap = j && j.result && j.result.snapshot;
+  if (!snap) return null;
+  const id = pane || (state.termPane && state.termPane.paneId) || '';
+  const panes = Array.isArray(snap.panes) ? snap.panes : [];
+  const agents = Array.isArray(snap.agents) ? snap.agents : [];
+  const p = panes.find((x) => x && x.pane_id === id) || {};
+  const a = agents.find((x) => x && x.pane_id === id) || null;
+  return {
+    cwd: p.cwd || (a && (a.cwd || a.workdir)) || '',
+    status: normStatus((a && a.agent_status) || p.agent_status),
+    name: (a && (a.name || a.agent)) || '',
+  };
+}
+
+function refreshChrome() {
+  if (!state.termPane) return;
+  const same = ui && ui.sessionId === state.sessionId;
+  if (same && ui.dot) {
+    const st = state.termPane.status;
+    ui.dot.className = st === 'working' ? 'dot run' : st === 'blocked' ? 'dot pending' : 'dot';
+    ui.dot.title = st === 'blocked' ? '等你确认' : st === 'working' ? '运行中' : '空闲';
+  }
+  if (same && typeof ui.paintMeta === 'function') {
+    try { ui.paintMeta(); } catch {}
+  }
+}
+
+function setCwd(cwd) {
+  if (!cwd || !state.termPane) return;
+  state.termPane.cwd = cwd;
+  state.sessionCwd = cwd;
+}
+
+function dshMessage(m, pane, i) {
+  const text = String((m && m.text) || '');
+  return {
+    id: 'dsh-' + pane + '-' + i,
+    role: m && m.role === 'user' ? 'user' : 'assistant',
+    text,
+    blocks: text ? [{ type: 'text', text }] : [],
+    time: (m && m.time) || '',
+  };
+}
+
+function liveMessage(pane) {
+  const live = TERM.live;
+  const text = (live && live.text) || '';
+  const blocks = [];
+  if (text) blocks.push({ type: 'text', text });
+  if (live) for (const t of live.tools) blocks.push(t);
+  return { id: 'dsh-live-' + pane, role: 'assistant', text, blocks, time: '' };
+}
+
+function syncDshMessages() {
+  if (!state.termPane) return;
+  const pane = state.termPane.paneId;
+  const out = TERM.dshBase.slice();
+  if (TERM.live && (TERM.live.text || TERM.live.tools.length)) out.push(liveMessage(pane));
+  state.messages = out;
+}
+
+function applyDshState(j, pane) {
+  TERM.dshBase = Array.isArray(j && j.messages)
+    ? j.messages.map((m, i) => dshMessage(m, pane, i))
+    : [];
+  if (j && j.cwd) setCwd(j.cwd);
+  if (state.termPane) {
+    state.termPane.dshSessionId = (j && j.sessionId) || '';
+    state.termPane.status = j && j.busy ? 'working' : 'idle';
+  }
+  setBusy(!!(j && j.busy));
+  syncDshMessages();
+  refreshChrome();
+  paint();
+}
+
+async function loadDshState(pane, gen) {
+  if (gen !== TERM.gen) return null;
+  const j = await fetchJson('/agents/dsh/state?pane=' + encodeURIComponent(pane));
+  if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return j;
+  if (j && j.exists) applyDshState(j, pane);
+  return j;
+}
+
+function handleDshEvent(ev, pane, gen) {
+  if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+  if (!ev || ev.type === 'ping') return;
+  if (!TERM.live) TERM.live = { text: '', tools: [] };
+  const t = ev.type;
+  if (t === 'text') {
+    TERM.live.text = (TERM.live.text ? TERM.live.text + '\n\n' : '') + String(ev.text || '');
+    state.termPane.status = 'working';
+  } else if (t === 'thinking') {
+    state.termPane.status = 'working';
+  } else if (t === 'tool_call') {
+    TERM.live.tools.push({ type: 'tool-call', name: String(ev.tool || ev.name || 'tool'), input: '' });
+    state.termPane.status = 'working';
+  } else if (t === 'tool_result') {
+    TERM.live.tools.push({ type: 'tool-result', name: String(ev.tool || ev.name || ''), input: '' });
+  } else if (t === 'status') {
+    if (ev.phase === 'step_start') state.termPane.status = 'working';
+  } else if (t === 'final') {
+    if (typeof ev.text === 'string' && ev.text) TERM.live.text = ev.text;
+  } else if (t === 'done') {
+    if (ev.message) TERM.dshBase.push(dshMessage(ev.message, pane, TERM.dshBase.length));
+    TERM.live = null;
+    setBusy(false);
+    if (state.termPane) state.termPane.status = 'idle';
+    syncDshMessages();
+    refreshChrome();
+    paint();
+    loadDshState(pane, gen).catch(() => {});
+    return;
+  }
+  syncDshMessages();
+  refreshChrome();
+  paint();
+}
+
+function startDshStream(pane, gen) {
+  if (TERM.streamCtrl) return;
+  const ctrl = new AbortController();
+  TERM.streamCtrl = ctrl;
+  TERM.refresh = () => { loadDshState(pane, gen).catch(() => {}); };
+  fetch('/agents/dsh/stream?pane=' + encodeURIComponent(pane), {
+    headers: headersFor(false),
+    signal: ctrl.signal,
+    cache: 'no-store',
+  })
+    .then(async (r) => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      if (gen !== TERM.gen) { try { ctrl.abort(); } catch {} return; }
+      state.stream = 'open';
+      refreshChrome();
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (!line) continue;
+          try { handleDshEvent(JSON.parse(line), pane, gen); } catch {}
+        }
+      }
+    })
+    .catch((e) => {
+      if (ctrl.signal.aborted) return;
+      if (gen === TERM.gen) toast('终端流断开：' + (e.message || e));
+    })
+    .finally(() => {
+      if (TERM.streamCtrl === ctrl) TERM.streamCtrl = null;
+      if (gen === TERM.gen) loadDshState(pane, gen).catch(() => {});
+    });
+}
+
+function applySnapshot(j, pane) {
+  const info = readSnapshot(j, pane);
+  if (!info || !state.termPane) return null;
+  if (info.cwd) setCwd(info.cwd);
+  if (info.name) TERM.target = info.name;
+  if (state.termPane.kind === 'dsh') {
+    state.termPane.status = state.busy ? 'working' : info.status;
+  } else {
+    state.termPane.status = info.status;
+    if (info.status === 'working') {
+      setBusy(true);
+    } else if (Date.now() - (TERM.lastSendAt || 0) > 3000) {
+      setBusy(false);
+    }
+  }
+  refreshChrome();
+  return info;
+}
+
+function startSnapshotPoll(pane, gen) {
+  const tick = async () => {
+    if (document.hidden) return;
+    if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+    try {
+      const j = await fetchJson('/agents/snapshot');
+      if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+      applySnapshot(j, pane);
+      paint();
+    } catch {}
+  };
+  tick();
+  TERM.statusPoll = setInterval(tick, 2500);
+}
+
+function normalizeChatMessage(m, pane, i) {
+  if (!m || typeof m !== 'object') return null;
+  const role = m.role === 'user' ? 'user' : m.role === 'tool' ? 'tool' : 'assistant';
+  const text = String(m.text || '');
+  const tools = Array.isArray(m.tools) ? m.tools : [];
+  const blocks = [];
+  if (text) blocks.push({ type: 'text', text });
+  for (const t of tools) {
+    blocks.push({ type: 'tool-call', name: (t && t.name) || 'tool', input: (t && t.input) || '' });
+  }
+  if (!text && !blocks.length) return null;
+  return { id: 'chat-' + pane + '-' + i, role, text, blocks, time: m.time || '' };
+}
+
+function mergeLocalSent(msgs) {
+  const pending = TERM.localSent.slice();
+  const out = [];
+  for (const m of msgs) {
+    if (m.role === 'user') {
+      const idx = pending.findIndex((x) => x.text === m.text);
+      if (idx >= 0) pending.splice(idx, 1);
+    }
+    out.push(m);
+  }
+  TERM.localSent = pending;
+  return out.concat(pending);
+}
+
+function applyChat(j, pane) {
+  if (!j || !state.termPane) return;
+  let msgs = [];
+  if (Array.isArray(j.messages) && j.messages.length) {
+    msgs = j.messages.map((m, i) => normalizeChatMessage(m, pane, i)).filter(Boolean);
+  } else if (j.fallback === 'pane' && j.paneText) {
+    const text = String(j.paneText).replace(/\r/g, '').trim();
+    if (text) {
+      msgs = [{
+        id: 'chat-pane-' + pane,
+        role: 'assistant',
+        text,
+        blocks: [{ type: 'text', text }],
+        time: '',
+      }];
+    }
+  }
+  if (msgs.length || Array.isArray(j.messages)) state.messages = mergeLocalSent(msgs);
+}
+
+async function resolveTarget(pane) {
+  if (TERM.target) return TERM.target;
+  try {
+    const j = await fetchJson('/agents/snapshot');
+    const info = readSnapshot(j, pane);
+    if (info && info.name) {
+      TERM.target = info.name;
+      return info.name;
+    }
+  } catch {}
+  return '';
+}
+
+function startChatPoll(pane, gen) {
+  const tick = async () => {
+    if (document.hidden) return;
+    if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+    const [chatR, snapR] = await Promise.allSettled([
+      fetchJson('/agents/chat?pane=' + encodeURIComponent(pane) + '&limit=200'),
+      fetchJson('/agents/snapshot'),
+    ]);
+    if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+    if (snapR.status === 'fulfilled') applySnapshot(snapR.value, pane);
+    if (chatR.status === 'fulfilled') applyChat(chatR.value, pane);
+    state.stream = 'open';
+    refreshChrome();
+    paint();
+  };
+  TERM.refresh = tick;
+  tick();
+  TERM.poll = setInterval(tick, 2000);
+}
+
+function startDsh(pane, gen) {
+  if (state.termPane) state.termPane.kind = 'dsh';
+  startDshStream(pane, gen);
+  startSnapshotPoll(pane, gen);
+}
+
+function startNonDsh(pane, gen) {
+  startChatPoll(pane, gen);
+}
+
+function openTerminalSession(paneId, meta = {}) {
+  if (!paneId) { toast('终端 pane 无效'); return; }
+  cleanupTerminalSession(true);
+  // 宿主 Chat 的 SSE / 轮询必须先停掉，否则两套数据会互相覆盖
+  try { state.live && state.live.close(); } catch {}
+  state.live = null;
+  clearInterval(state.poll);
+  state.poll = null;
+  clearInterval(state.subagentPoll);
+  state.subagentPoll = null;
+
+  const kind = String(meta.kind || meta.agent || '').toLowerCase();
+  state.view = 'session';
+  state.sessionId = 'term:' + paneId;
+  state.sessionTitle = meta.title || meta.kind || '终端';
+  state.sessionCwd = meta.cwd || '';
+  state.termPane = {
+    paneId,
+    kind,
+    title: meta.title || '',
+    cwd: meta.cwd || '',
+    status: normStatus(meta.status),
+    blockedTail: '',
+    dshSessionId: '',
+  };
+  state.messages = [];
+  state.cards = [];
+  state.steps = [];
+  state.busy = false;
+  state.busySince = 0;
+  state.permCurrent = '';
+  state.model = '';
+  state.msgLimit = 120;
+  state.unseen = 0;
+  state.pending = [];
+  state.queue = [];
+  state.lastSeq = 0;
+  state.lastMsgLoad = 0;
+  state.stream = 'open';
+  state.turn = null;
+  state.turnStartedAt = 0;
+  state.stopSummary = null;
+  state.stepsTurn = null;
+  state.phase = null;
+  state.stepsDone = null;
+  state.subagents = [];
+  state.subagentsFor = null;
+  state.subagentsAt = 0;
+  TERM.target = meta.agent || '';
+  const gen = TERM.gen;
+  render();
+
+  (async () => {
+    if (kind === 'dsh') {
+      try {
+        await loadDshState(paneId, gen);
+      } catch (e) {
+        if (gen === TERM.gen) toast('读取终端会话失败：' + (e.message || e));
+      }
+      if (gen !== TERM.gen) return;
+      startDsh(paneId, gen);
+      return;
+    }
+    // 列表快照不一定带得出 DSH：先探一次 /dsh/state，存在就按 DSH 接。
+    try {
+      const j = await fetchJson('/agents/dsh/state?pane=' + encodeURIComponent(paneId));
+      if (gen !== TERM.gen) return;
+      if (j && j.exists) {
+        applyDshState(j, paneId);
+        startDsh(paneId, gen);
+        return;
+      }
+    } catch {}
+    if (gen !== TERM.gen) return;
+    startNonDsh(paneId, gen);
+  })();
+}
+
+function cleanupTerminalSession(clearPane = false) {
+  TERM.gen += 1;
+  if (TERM.streamCtrl) {
+    try { TERM.streamCtrl.abort(); } catch {}
+    TERM.streamCtrl = null;
+  }
+  clearInterval(TERM.poll);
+  TERM.poll = null;
+  clearInterval(TERM.statusPoll);
+  TERM.statusPoll = null;
+  TERM.refresh = null;
+  TERM.dshBase = [];
+  TERM.live = null;
+  TERM.localSent = [];
+  TERM.target = '';
+  TERM.lastSendAt = 0;
+  if (clearPane) {
+    state.termPane = null;
+    state.busy = false;
+    state.busySince = 0;
+    if (state.stream !== 'idle') state.stream = 'idle';
+  }
+}
+
+async function sendTerminalMessage(text) {
+  const t = state.termPane;
+  const msg = String(text || '').trim();
+  if (!t || !msg) return false;
+  const pane = t.paneId;
+  const gen = TERM.gen;
+  const opt = {
+    id: 'term-user-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000),
+    role: 'user',
+    text: msg,
+    blocks: [{ type: 'text', text: msg }],
+    time: new Date().toISOString(),
+    pending: true,
+  };
+  if (t.kind === 'dsh') {
+    TERM.dshBase.push(opt);
+    syncDshMessages();
+  } else {
+    TERM.localSent.push(opt);
+    state.messages.push(opt);
+  }
+  paint();
+
+  try {
+    if (t.kind === 'dsh') {
+      await fetchJson('/agents/dsh/send', {
+        method: 'POST',
+        body: JSON.stringify({ pane, text: msg, cwd: state.sessionCwd || '' }),
+      });
+    } else {
+      const target = await resolveTarget(pane);
+      if (gen !== TERM.gen) return false;
+      if (!target) throw new Error('这个终端还没有可对话的 Agent');
+      await fetchJson('/agents/prompt', {
+        method: 'POST',
+        body: JSON.stringify({ pane, target, text: msg }),
+      });
+    }
+    if (gen !== TERM.gen) return true;
+    opt.pending = false;
+    TERM.lastSendAt = Date.now();
+    setBusy(true);
+    if (state.termPane) state.termPane.status = 'working';
+    if (t.kind === 'dsh') startDshStream(pane, gen);
+    refreshChrome();
+    paint();
+    return true;
+  } catch (e) {
+    if (gen !== TERM.gen) return false;
+    if (t.kind === 'dsh') {
+      TERM.dshBase = TERM.dshBase.filter((m) => m !== opt);
+      syncDshMessages();
+    } else {
+      TERM.localSent = TERM.localSent.filter((m) => m !== opt);
+      state.messages = state.messages.filter((m) => m !== opt);
+    }
+    paint();
+    toast('发送失败：' + (e.message || e));
+    return false;
+  }
+}
+
+async function stopTerminalSession() {
+  const t = state.termPane;
+  if (!t) return;
+  try {
+    if (t.kind === 'dsh') {
+      await fetchJson('/agents/dsh/stop', {
+        method: 'POST',
+        body: JSON.stringify({ pane: t.paneId }),
+      });
+    } else {
+      await fetchJson('/agents/keys', {
+        method: 'POST',
+        body: JSON.stringify({ pane: t.paneId, keys: ['C-c'] }),
+      });
+      toast('已发送 Ctrl-C');
+    }
+    setBusy(false);
+    if (state.termPane && state.termPane.kind === 'dsh') state.termPane.status = 'idle';
+    refreshChrome();
+    paint();
+  } catch (e) {
+    toast('停止失败：' + (e.message || e));
+  }
+}
+
+async function sendTerminalKey(key) {
+  const t = state.termPane;
+  if (!t || !key) return false;
+  try {
+    await fetchJson('/agents/keys', {
+      method: 'POST',
+      body: JSON.stringify({ pane: t.paneId, keys: [String(key)] }),
+    });
+    return true;
+  } catch (e) {
+    toast('发送按键失败：' + (e.message || e));
+    return false;
+  }
+}
+
+function refreshTerminalSession() {
+  if (!state.termPane) return;
+  if (typeof TERM.refresh === 'function') { TERM.refresh(); return; }
+  const pane = state.termPane.paneId;
+  const gen = TERM.gen;
+  loadDshState(pane, gen).catch(() => {});
+}
+return { cleanupTerminalSession, isTerminalSession, openTerminalSession, refreshTerminalSession, sendTerminalKey, sendTerminalMessage, stopTerminalSession };
+})();
+
+// === src/features/terminal.js ===
+const __m22 = (() => {
 const { loadRoots, render } = __m0;
 const { APP_VERSION } = __m12;
 const { state } = __m2;
@@ -4608,6 +5183,7 @@ const { toast } = __m4;
 const { openSheet } = __m13;
 const { openDrawer } = __m14;
 const { openFileDrawer } = __m15;
+const { openTerminalSession } = __m21;
 
 const termAgents = { items: [], at: 0, loading: false, authErr: false };
 
@@ -4691,7 +5267,14 @@ async function createTerminalTab(cwd, startKind = '') {
     termAgents.at = 0;
     loadTermAgents();
     document.querySelectorAll('.termoverlay').forEach((n) => n.remove());
-    if (j.paneId) openTerminal(j.paneId, cwd);
+    if (j.paneId) {
+      // 新建后直接进统一 Chat 视图；原始终端留在顶栏「终端」按钮里
+      const kind = startKind === 'agy' ? 'gemini' : (startKind || '');
+      const title = startKind
+        ? (labelMap[startKind] || startKind)
+        : (String(cwd || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || '终端');
+      openTerminalSession(j.paneId, { paneId: j.paneId, kind, title, cwd: cwd || '', status: 'idle' });
+    }
   } catch (e) { toast('\u521B\u5EFA\u5931\u8D25\uFF1A' + (e.message || e)); }
 }
 
@@ -4732,7 +5315,7 @@ function appendTermGroup(main) {
   if (!closed) {
     if (!items.length) box.append(el('div', { class: 'empty', text: '\u6CA1\u6709\u7EC8\u7AEF' }));
     for (const it of items) {
-      box.append(el('div', { class: 'row', onclick: () => openTerminal(it.paneId, it.cwd) },
+      box.append(el('div', { class: 'row', onclick: () => openTerminalSession(it.paneId, it) },
         el('span', { class: 'dot' + (it.status === 'working' ? ' run' : '') }),
         el('div', { class: 'body' },
           el('div', { class: 't' },
@@ -4824,7 +5407,7 @@ function renderTerminalTab(main) {
     for (const it of list) {
       const stTxt = it.status === 'working' ? '运行中' : it.status === 'blocked' ? '等你确认' : '空闲';
       const dotCls = 'dot' + (it.status === 'working' ? ' run' : it.status === 'blocked' ? ' pending' : '');
-      main.append(el('div', { class:'row', onclick: () => openTerminal(it.paneId, it.cwd) },
+      main.append(el('div', { class:'row', onclick: () => openTerminalSession(it.paneId, it) },
         el('span', { class: dotCls }),
         el('div', { class:'body' },
           el('div', { class:'t' },
@@ -4858,7 +5441,8 @@ async function closeTerminal(it) {
     loadTermAgents();
   } catch (e) { toast('\u5173\u95ED\u5931\u8D25\uFF1A' + (e.message || e)); }
 }
-function openTerminal(paneId, cwdHint) {
+function openTerminal(paneId, cwdHint, opts) {
+  const rawOnly = !!(opts && opts.rawOnly);
   const known = (termAgents.items || []).find((x) => x.paneId === paneId);
   const mask = el('div', { class: 'termoverlay' });
   // 记下当前 pane 的 cwd：顶栏 📁 和 iframe 左滑都优先用它，取不到才回退会话目录
@@ -4872,7 +5456,8 @@ function openTerminal(paneId, cwdHint) {
     el('button', { class: 'ico', text: '\uD83D\uDCC1', title: '\u6587\u4EF6', onclick: () => openFileDrawer(activeCwd()) }),
     el('span', { style: 'flex:1' }),
     el('button', { class: 'ico', text: '\u2715', onclick: () => mask.remove() }));
-  const frame = el('iframe', { class: 'termframe', src: '/agents/?embed=1&pcomposer=1&pane=' + encodeURIComponent(paneId || '') + '&v=' + encodeURIComponent(APP_VERSION) });
+  // rawOnly：从 Chat 顶栏的「终端」逃生口进来，强制 Iframe 以原始终端视图打开
+  const frame = el('iframe', { class: 'termframe', src: '/agents/?embed=1&pcomposer=1&pane=' + encodeURIComponent(paneId || '') + '&v=' + encodeURIComponent(APP_VERSION) + (rawOnly ? '&view=term' : '') });
   const tta = el('div', { class: 'tta', contenteditable: 'true' });
   tta.setAttribute('data-ph', '\u7EE7\u7EED\u8FFD\u95EE\uFF0CEnter \u53D1\u9001');
   const post = (m) => { try { frame.contentWindow.postMessage(m, location.origin); } catch {} };
@@ -4931,7 +5516,7 @@ return { loadTermAgents, newTerminal, renderTerminalTab, termAgents, termToken }
 })();
 
 // === src/features/voice.js ===
-const __m22 = (() => {
+const __m23 = (() => {
 const { paintProg } = __m0;
 const { SPEECH_AUTO_KEY, SPEECH_HOLD_KEY } = __m1;
 const { state, ui } = __m2;
@@ -5110,7 +5695,7 @@ return { autoReadLatest, cancelVoiceInput, primeSpeech, setSpeechAuto, setSpeech
 })();
 
 // === src/features/acp.js ===
-const __m23 = (() => {
+const __m24 = (() => {
 const { state } = __m2;
 const { el } = __m3;
 
@@ -5642,14 +6227,14 @@ return { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, ACP_TOKEN_KEY, acpApi, acpCancel
 })();
 
 // === src/features/steps.js ===
-const __m24 = (() => {
+const __m25 = (() => {
 const { loadStopSummary, paintSession } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
 const { api } = __m6;
-const { acpCancel, isAcpSession } = __m23;
-const { speechAutoOn, stopSpeak } = __m22;
+const { acpCancel, isAcpSession } = __m24;
+const { speechAutoOn, stopSpeak } = __m23;
 
 function markBusy(on) {
   const now = !!on;
@@ -5926,6 +6511,14 @@ function paintProg(force = false) {
   strip.replaceChildren();
   if (mode === 'offline') {
     strip.append(el('div', { class:'row' }, el('span', { class:'cur', text:'实时连接断开，重连中…' })));
+  } else if (mode === 'run' && state.termPane) {
+    // 终端会话没有宿主的步骤投影：只报运行中 + 停止按钮，不画假的 N 步
+    strip.append(el('div', { class:'row' },
+      el('span', { class:'pdot' }),
+      el('span', { class:'ltext', 'aria-live':'polite' },
+        el('b', { text:'运行中' }),
+        el('span', { class:'cur', text: state.termPane.title || '终端' })),
+      el('span', { class:'t', text: progElapsed() })));
   } else if (mode === 'run') {
     const label = total ? `第 ${idx || 1}/${total} 步` : `已跑 ${state.steps.length} 步`;
     const summary = cur ? stepSummary(cur) : (state.steps.length ? '' : (isAcpSession(state.sessionId) ? '思考中…' : '深度求索中…'));
@@ -6035,14 +6628,14 @@ return { applyLiveSteps, beginTurn, endTurn, findTodoPhase, fmtElapsed, markBusy
 })();
 
 // === src/features/stop-summary.js ===
-const __m25 = (() => {
+const __m26 = (() => {
 const { paintSession } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
 const { saveDraft } = __m10;
 const { api } = __m6;
-const { fmtElapsed } = __m24;
+const { fmtElapsed } = __m25;
 
 function turnFromFrame(frame, ev) {
   const candidates = [
@@ -6218,7 +6811,7 @@ return { loadStopSummary, normalizeStopSummary, renderStopCard, revealStopCard, 
 })();
 
 // === src/core/theme.js ===
-const __m26 = (() => {
+const __m27 = (() => {
 const { SKIN_KEY, THEME_KEY } = __m1;
 
 function applyTheme(mode) {
@@ -6241,21 +6834,21 @@ return { applySkin, applyTheme };
 })();
 
 // === src/features/session-actions.js ===
-const __m27 = (() => {
+const __m28 = (() => {
 const { openGit, openSession, paintSession, refreshAll, render } = __m0;
 const { APP_VERSION } = __m12;
 const { FALLBACK_COMMANDS, LS, SKIN_KEY, THEME_KEY } = __m1;
 const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
-const { applySkin, applyTheme } = __m26;
+const { applySkin, applyTheme } = __m27;
 const { saveListCache } = __m5;
 const { api } = __m6;
 const { setNetMode } = __m7;
 const { openSheet } = __m13;
 const { openInfoBox } = __m11;
 const { openFileDrawer, samePath } = __m15;
-const { acpSetModel, acpTaskMeta, buildQuotaCard, isAcpSession, loadQuota } = __m23;
+const { acpSetModel, acpTaskMeta, buildQuotaCard, isAcpSession, loadQuota } = __m24;
 
 function workspaceOf(sessionId) {
   for (const w of state.workspaces) {
@@ -6819,7 +7412,7 @@ return { createWorkspaceAt, ensureCommands, forkSessionAt, loadArchived, loadMod
 })();
 
 // === src/core/sse.js ===
-const __m28 = (() => {
+const __m29 = (() => {
 const { onFrame } = __m0;
 const { state } = __m2;
 const { apiUrl } = __m6;
@@ -6877,15 +7470,15 @@ return { openStream };
 })();
 
 // === src/features/subagents.js ===
-const __m29 = (() => {
+const __m30 = (() => {
 const { paint, render, repaintSessionKeepingScroll } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
 const { mdToHtml } = __m18;
 const { api } = __m6;
-const { acpCancel, isAcpSession, loadAcpSubagentMessages, loadAcpSubagentsFor } = __m23;
-const { fmtElapsed } = __m24;
+const { acpCancel, isAcpSession, loadAcpSubagentMessages, loadAcpSubagentsFor } = __m24;
+const { fmtElapsed } = __m25;
 
 const SUB_META = {
   running: { cls:'run', dot:'run', label:'跑中' },
@@ -7311,7 +7904,7 @@ return { SUB_META, goBackFromSubagent, interruptSubagent, loadSubagentMessages, 
 })();
 
 // === src/features/queue-cards.js ===
-const __m30 = (() => {
+const __m31 = (() => {
 const { loadMessages, paint, paintSession, refreshAll } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
@@ -7319,7 +7912,7 @@ const { toast } = __m4;
 const { saveDraft } = __m10;
 const { api } = __m6;
 const { syncBadge } = __m8;
-const { acpRespondPermission } = __m23;
+const { acpRespondPermission } = __m24;
 
 function queueText(it) {
   const c = (it && it.message && it.message.content) || (it && it.content) || [];
@@ -7592,21 +8185,22 @@ return { cancelQueueEdit, pruneCards, pushCard, queueOpen, queueState, renderCar
 })();
 
 // === src/features/sync.js ===
-const __m31 = (() => {
+const __m32 = (() => {
 const { paint, paintSession, render } = __m0;
 const { state, ui } = __m2;
 const { clearLocalCaches, readMsgCache, saveListCache, saveMsgCache } = __m5;
 const { api } = __m6;
-const { openStream } = __m28;
+const { openStream } = __m29;
 const { markOpened, markRead, markSessionSeen, syncBadge } = __m8;
 const { closeDrawer, paintOpenDrawer } = __m14;
-const { autoReadLatest, cancelVoiceInput, stopSpeak } = __m22;
-const { applyLiveSteps, beginTurn, endTurn, findTodoPhase, markBusy, paintProg, phaseFromMessages, refreshStepsSheet, resetSteps, samePhase, syncBusyTicker } = __m24;
-const { turnFromFrame } = __m25;
-const { loadSubagents } = __m29;
-const { pushCard } = __m30;
-const { acpOpenStream, acpToken, isAcpSession, loadAcpSessionData, loadAcpTasks } = __m23;
-const { loadModel } = __m27;
+const { autoReadLatest, cancelVoiceInput, stopSpeak } = __m23;
+const { applyLiveSteps, beginTurn, endTurn, findTodoPhase, markBusy, paintProg, phaseFromMessages, refreshStepsSheet, resetSteps, samePhase, syncBusyTicker } = __m25;
+const { turnFromFrame } = __m26;
+const { loadSubagents } = __m30;
+const { pushCard } = __m31;
+const { acpOpenStream, acpToken, isAcpSession, loadAcpSessionData, loadAcpTasks } = __m24;
+const { loadModel } = __m28;
+const { cleanupTerminalSession } = __m21;
 
 async function refreshAll(force=false) {
   const tok = state.token;
@@ -7662,6 +8256,7 @@ function openSession(s) {
   closeDrawer();
   stopSpeak();
   cancelVoiceInput();
+  cleanupTerminalSession(true);   // 从终端 Chat 切回宿主会话：停掉终端流/轮询，别串台
   state.autoReadPending = false;
   state.view = 'session';
   state.sessionId = s.sessionId;
@@ -7954,7 +8549,7 @@ return { loadMessages, onFrame, openSession, refreshAll, subscribeDevice, subscr
 })();
 
 // === src/views/pair.js ===
-const __m32 = (() => {
+const __m33 = (() => {
 const { render } = __m0;
 const { APP_VERSION } = __m12;
 const { CACHE_V2, LS } = __m1;
@@ -7962,7 +8557,7 @@ const { state, uuid } = __m2;
 const { el, pasteInto, root } = __m3;
 const { idbInit, idbState } = __m5;
 const { api, friendlyAuthError } = __m6;
-const { refreshAll } = __m31;
+const { refreshAll } = __m32;
 
 function renderPair() {
   const input = el('input', { inputmode:'numeric', maxlength:'6', placeholder:'000000', autocomplete:'one-time-code' });
@@ -8040,7 +8635,7 @@ return { renderPair };
 })();
 
 // === src/features/search.js ===
-const __m33 = (() => {
+const __m34 = (() => {
 const { state } = __m2;
 const { plain } = __m10;
 const { readMsgCache } = __m5;
@@ -8121,7 +8716,7 @@ return { buildSearchResults, hlText, snippetAround };
 })();
 
 // === src/features/preview.js ===
-const __m34 = (() => {
+const __m35 = (() => {
 const { render } = __m0;
 const { api } = __m6;
 const { state } = __m2;
@@ -9659,7 +10254,7 @@ return { consumePreviewResume, disposePreview, openPortPreview, renderPreview };
 })();
 
 // === src/views/list.js ===
-const __m35 = (() => {
+const __m36 = (() => {
 const { render } = __m0;
 const { LS } = __m1;
 const { state } = __m2;
@@ -9669,13 +10264,13 @@ const { DOT_CLASS, STATE_LABEL, isUnread, sessionState } = __m8;
 const { installPullToRefresh } = __m9;
 const { openSheet, sheetIconSVG } = __m13;
 const { NAV_ICONS, connPill } = __m11;
-const { buildSearchResults, hlText } = __m33;
-const { loadTermAgents, renderTerminalTab, termAgents } = __m21;
-const { acpToken, loadAcpTasks, normPath, setAcpToken } = __m23;
-const { openPortPreview } = __m34;
+const { buildSearchResults, hlText } = __m34;
+const { loadTermAgents, renderTerminalTab, termAgents } = __m22;
+const { acpToken, loadAcpTasks, normPath, setAcpToken } = __m24;
+const { openPortPreview } = __m35;
 const { toast } = __m4;
-const { loadArchived, newWorkspace, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } = __m27;
-const { openSession, refreshAll } = __m31;
+const { loadArchived, newWorkspace, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } = __m28;
+const { openSession, refreshAll } = __m32;
 
 function renderList(wrap, opts = {}) {
   if (Date.now() - termAgents.at > 15000) loadTermAgents();
@@ -9992,7 +10587,7 @@ return { renderList };
 })();
 
 // === src/views/new-session.js ===
-const __m36 = (() => {
+const __m37 = (() => {
 const { render } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
@@ -10000,9 +10595,9 @@ const { toast } = __m4;
 const { api } = __m6;
 const { openSheet, sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
-const { createWorkspaceAt, openWorkspacePicker } = __m27;
-const { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, buildQuotaCard, createAcpTask, formatQuotaSub, loadQuota } = __m23;
-const { openSession, refreshAll } = __m31;
+const { createWorkspaceAt, openWorkspacePicker } = __m28;
+const { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, buildQuotaCard, createAcpTask, formatQuotaSub, loadQuota } = __m24;
+const { openSession, refreshAll } = __m32;
 
 function renderNewSession(wrap) {
   if (acpToken() && Date.now() - (state.quotaAt || 0) > 60000) {
@@ -10149,7 +10744,7 @@ return { renderNewSession };
 })();
 
 // === src/views/session.js ===
-const __m37 = (() => {
+const __m38 = (() => {
 const { render } = __m0;
 const { resetUi, state, ui, uuid } = __m2;
 const { copyText, decorateCodeCopies, el } = __m3;
@@ -10163,14 +10758,16 @@ const { NAV_ICONS, headerEl, openInfoBox } = __m11;
 const { hydrateImages, openImageFull } = __m17;
 const { openFileDrawer } = __m15;
 const { hydrateAttachments, openFileCard, splitAttachmentNotes, uploadFile } = __m20;
-const { cancelVoiceInput, speakBtnHtml, speakText, speechHoldOn, speechRecogCtor, stopSpeak, voiceState } = __m22;
-const { markBusy, paintProg, stopRun, syncBusyTicker } = __m24;
-const { renderStopCard, revealStopCard, stopSummaryItem } = __m25;
-const { renderSubagentBar, subagentBarItem } = __m29;
-const { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } = __m30;
-const { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } = __m27;
-const { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } = __m23;
-const { loadMessages, refreshAll } = __m31;
+const { cancelVoiceInput, speakBtnHtml, speakText, speechHoldOn, speechRecogCtor, stopSpeak, voiceState } = __m23;
+const { markBusy, paintProg, stopRun, syncBusyTicker } = __m25;
+const { renderStopCard, revealStopCard, stopSummaryItem } = __m26;
+const { renderSubagentBar, subagentBarItem } = __m30;
+const { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } = __m31;
+const { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } = __m28;
+const { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } = __m24;
+const { cleanupTerminalSession, isTerminalSession, refreshTerminalSession, sendTerminalMessage, stopTerminalSession } = __m21;
+const { openTerminal } = __m22;
+const { loadMessages, refreshAll } = __m32;
 
 function repaintSessionKeepingScroll() {
   if (state.view !== 'session' || !ui || !ui.body) return;
@@ -10205,6 +10802,7 @@ function paintSession({ scroll = 'auto' } = {}) {
   }
   ui.prevCount = feed.length;
   if (ui.stopBtn) ui.stopBtn.style.display = state.busy ? 'grid' : 'none';
+  if (ui.syncSendState) ui.syncSendState();
   if (ui.updateJump) ui.updateJump();
   // ---- 增量渲染：只改动变化的那几条，避免整列表重建导致抖动 / 图片重新取回 ----
   const items = [];
@@ -10356,28 +10954,61 @@ function paint() {
 
 function renderSession(wrap) {
   if (state.rec) cancelVoiceInput();
-  const back = el('button', { class:'ico', text:'‹', title:'返回会话列表', onclick: () => {
+  const termMode = isTerminalSession();
+  const leave = () => {
     try { state.live && state.live.close(); } catch {}
     clearInterval(state.poll);
+    cleanupTerminalSession(true);
     state.view = 'list'; ui.sessionId = null; render(); refreshAll();
-  }});
+  };
+  const back = el('button', { class:'ico', text:'‹', title:'返回会话列表', onclick: leave });
   const dot = el('span', {
     class: state.stream === 'open' ? 'dot run' : 'dot',
     title: state.stream === 'open' ? '实时已连接' : '连接中…',
   });
-  const more = el('button', { class:'ico', text:'⋯', onclick: () => openSheet([
+  const more = el('button', { class:'ico', text:'⋯', onclick: () => openSheet(termMode ? [
+    { label:'刷新消息', icon:'⟳', run: () => refreshTerminalSession() },
+    { label:'文件', icon:'📁', run: () => openFileDrawer(state.sessionCwd || '') },
+    { label:'原始终端', icon:'>_', run: () => openTerminal(state.termPane.paneId, state.sessionCwd, { rawOnly:true }) },
+    { label:'重新加载', icon:'↻', run: reloadApp },
+    { label:'回到列表', icon:'‹', run: leave },
+  ] : [
     { label:'刷新消息', icon:'⟳', run: () => loadMessages(true) },
     { label:'文件', icon:'📁', run: () => openFileDrawer(state.sessionCwd || '') },
     { label:'重新加载', icon:'↻', run: reloadApp },
     { label:'恢复链接', icon:'🔗', run: openRecovery },
-    { label:'回到列表', icon:'‹', run: () => { state.live?.close(); clearInterval(state.poll); state.view='list'; ui.sessionId=null; render(); refreshAll(); } },
+    { label:'回到列表', icon:'‹', run: leave },
   ]) });
-  wrap.append(headerEl(el('span', { class:'httl' }, dot, el('span', { class:'httltext', text: state.sessionTitle })), back, more));
+  // 终端会话顶栏：标题保留，右侧多一个原始终端逃生口；右侧改成自适应宽度
+  const rawTerm = termMode
+    ? el('button', {
+        class:'drbtn', text:'终端', title:'打开原始终端',
+        onclick: () => openTerminal(state.termPane.paneId, state.sessionCwd, { rawOnly:true }),
+      })
+    : null;
+  const right = rawTerm
+    ? el('div', { style:'display:flex;align-items:center;justify-content:flex-end;gap:2px' }, rawTerm, more)
+    : more;
+  const head = headerEl(el('span', { class:'httl' }, dot, el('span', { class:'httltext', text: state.sessionTitle })), back, right);
+  if (termMode) head.style.gridTemplateColumns = '44px 1fr auto';
+  wrap.append(head);
   const metabar = el('div', { class:'metabar' });
 
   // 标题下的会话用量（数据来自 /session/stats 的 sessionStats）
   function paintMeta() {
     if (!metabar) return;
+    if (isTerminalSession()) {
+      const t = state.termPane;
+      const st = t.status;
+      const label = st === 'working' ? '运行中' : st === 'blocked' ? '等你确认' : '空闲';
+      metabar.style.display = '';
+      metabar.replaceChildren(
+        el('span', { class: st === 'working' ? 'run' : '', text: label }),
+        t.kind ? el('span', { text: t.kind === 'dsh' ? 'DSH' : t.kind }) : null,
+        t.cwd ? el('span', { text: t.cwd, title: t.cwd, style:'max-width:min(72vw,420px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }) : null,
+      );
+      return;
+    }
     const s = state.sessStats;
     const c = state.ctxInfo || {};
     metabar.replaceChildren();
@@ -10413,6 +11044,7 @@ function renderSession(wrap) {
     for (const p of parts) metabar.append(p);
   }
   async function loadSessionStats() {
+    if (isTerminalSession()) return;   // 终端会话不请求宿主 /session/stats
     if (isAcpSession(state.sessionId)) return;
     try {
       const r = await api('/api/mobile/v1/session/stats?sessionId=' + encodeURIComponent(state.sessionId));
@@ -10444,6 +11076,7 @@ function renderSession(wrap) {
   loadSessionStats();
   // 点用量条看上下文构成
   metabar.addEventListener('click', () => {
+    if (isTerminalSession()) { toast(state.sessionCwd || '终端会话'); return; }
     const c = state.ctxInfo;
     if (!c || !c.breakdown) { toast('还没有上下文数据'); return; }
     const b = c.breakdown;
@@ -10515,8 +11148,8 @@ function renderSession(wrap) {
       for (const n of nodes) slashBox.append(n);
     };
 
-    // /指令
-    if (/^\/[^\s]*$/.test(t)) {
+    // /指令（宿主命令面板；终端会话没有这套命令，跳过 /commands 请求）
+    if (!isTerminalSession() && /^\/[^\s]*$/.test(t)) {
       const q = t.slice(1).toLowerCase();
       const list = await ensureCommands();
       const hits = list.filter(c => String(c.name || '').toLowerCase().includes(q)).slice(0, 8);
@@ -10621,7 +11254,8 @@ function renderSession(wrap) {
   let composerHasText = false;
   function syncSendDisabled() {
     const blocked = !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
-    sendBtn.disabled = blocked || !composerHasText;
+    const termBusy = isTerminalSession() && state.busy;   // 终端没有排队机制，跑完再发
+    sendBtn.disabled = blocked || !composerHasText || termBusy;
     sendBtn.classList.toggle('off', !composerHasText);
   }
   function syncInputButtons() {
@@ -10809,6 +11443,31 @@ function renderSession(wrap) {
     const sendTitle = state.sessionTitle;
     if (!sid) return;
     const sameSession = () => state.view === 'session' && state.sessionId === sid && ui.sessionId === sid;
+
+    // 终端会话：不走宿主 session/send，也没有附件上传；文本交给 /agents/*
+    if (isTerminalSession()) {
+      const plain = getText().trim();
+      if (!plain || sendBtn.disabled) return;
+      if (state.speaking) stopSpeak();
+      state.autoReadPending = false;
+      state.sending = true;
+      syncSendDisabled();
+      clearText();
+      saveDraft(sid, '');
+      const ok = await sendTerminalMessage(plain);
+      state.sending = false;
+      if (!ok && sameSession()) {
+        ta.textContent = plain;
+        saveDraft(sid, plain);
+        syncInputButtons();
+        try { caretToEnd(); ta.focus(); } catch {}
+      } else if (sameSession()) {
+        try { ta.blur(); } catch {}
+      }
+      if (sameSession()) syncInputButtons();
+      return;
+    }
+
     const text = getText().trim();
     const atts = state.pending.slice();
     if ((!text && !atts.length) || sendBtn.disabled) return;
@@ -10962,7 +11621,10 @@ function renderSession(wrap) {
 
 
   // 中断运行：正在跑的时候才出现
-  const stopBtn = el('button', { class:'stop', text:'■', title:'中断运行', onclick: () => stopRun() });
+  const stopBtn = el('button', { class:'stop', text:'■', title:'中断运行',
+    onclick: () => { if (isTerminalSession()) stopTerminalSession(); else stopRun(); } });
+  const plusBtn = el('button', { class:'plus', text:'+', onclick: () => fileInput.click() });
+  if (termMode) plusBtn.style.display = 'none';   // 终端 bridge 不支持图片/附件上传
   const qDock = el('div', { class:'qdock' });
   // 编辑排队消息时的提示条：文本进输入框，附件留在队列里（走宿主的 edit 动作）
   const editBar = el('div', { class:'qeditbar' });
@@ -10982,6 +11644,7 @@ function renderSession(wrap) {
   };
   const permBtn = el('button', { type:'button', class:'chip2 permchip', title:'调整会话权限', onclick: () => openPermissionPicker() });
   function paintPerm() {
+    if (isTerminalSession()) { permBtn.style.display = 'none'; return; }
     if (isAcpSession(state.sessionId)) {
       const hasModes = Array.isArray(state.acpModeOptions) && state.acpModeOptions.length > 0;
       permBtn.style.display = hasModes ? '' : 'none';
@@ -10994,7 +11657,9 @@ function renderSession(wrap) {
     permBtn.title = '会话权限：' + m.label;
     permBtn.classList.toggle('danger', danger);
   }
-  const chips = el('div', { class:'chips' }, modelRow, effortRow, permBtn);
+  const chips = termMode
+    ? el('div', { class:'chips' })
+    : el('div', { class:'chips' }, modelRow, effortRow, permBtn);
   paintPerm();
   async function choosePermission(name, label) {
     if (name === 'danger-full-access') {
@@ -11079,7 +11744,7 @@ function renderSession(wrap) {
     strip,
     el('div', { class:'composer' }, ta,
       el('div', { class:'crow' },
-        el('button', { class:'plus', text:'+', onclick: () => fileInput.click() }),
+        plusBtn,
         chips,        el('div', { class:'sendgroup' }, stopBtn, micBtn, sendBtn))),
     fileInput,
     metabar,
@@ -11101,7 +11766,7 @@ function renderSession(wrap) {
     if (!far) state.unseen = 0;
     // 记录「用户是不是在看最新消息」：键盘弹起、窗口缩放、贴底校正都靠它判断
     if (ui && ui.body === body) ui.atBottom = distance < 90;
-    if (distance < 90) markSessionSeen(state.sessionId);
+    if (distance < 90 && !isTerminalSession()) markSessionSeen(state.sessionId);
     updateJump();
   }, { passive: true });
 
@@ -11120,7 +11785,7 @@ function renderSession(wrap) {
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
     qDock, editBar, jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
-  if (isAcpSession(state.sessionId)) paintMeta();
+  if (isAcpSession(state.sessionId) || isTerminalSession()) paintMeta();
 
   // 首次绘制必须等 wrap 挂进 #root 之后：render() 在 renderSession 返回后才 append，
   // 而 paintSession 对未连接的 body 会直接 return。以前返回子代理只读页时这里画不出来，
@@ -11324,7 +11989,7 @@ function msgActions(m, alignRight) {
       html: speakBtnHtml(on),
     }));
   }
-  if (seq !== null && seq > 0) {
+  if (!isTerminalSession() && seq !== null && seq > 0) {
     row.append(el('button', { html: icFork + '<span>分支</span>', onclick: (e) => { e.stopPropagation(); forkSessionAt(m, seq); } }));
   }
   return row;
@@ -11385,7 +12050,7 @@ return { paint, paintSession, renderSession, repaintSessionKeepingScroll };
 })();
 
 // === src/views/files.js ===
-const __m38 = (() => {
+const __m39 = (() => {
 const { render } = __m0;
 const { state, ui } = __m2;
 const { el } = __m3;
@@ -11395,7 +12060,7 @@ const { api, rawText } = __m6;
 const { sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
 const { downloadHostFile, openHostPath } = __m20;
-const { loadRoots, workspaceOf } = __m27;
+const { loadRoots, workspaceOf } = __m28;
 
 async function openFiles(path) {
   state.view = 'files';
@@ -11559,7 +12224,7 @@ return { loadFiles, renderFiles };
 })();
 
 // === src/features/schedule-api.js ===
-const __m39 = (() => {
+const __m40 = (() => {
 const { render } = __m0;
 const { state } = __m2;
 const { el } = __m3;
@@ -12168,7 +12833,7 @@ return { SCHEDULE_FREQ_LABEL, createScheduleFromDraft, deleteSchedule, fmtSchedu
 })();
 
 // === src/views/settings.js ===
-const __m40 = (() => {
+const __m41 = (() => {
 const { render } = __m0;
 const { APP_VERSION } = __m12;
 const { state } = __m2;
@@ -12181,10 +12846,10 @@ const { setNetMode } = __m7;
 const { sheetIconSVG } = __m13;
 const { connPill, heatmap, heroBackHeader, miniBars } = __m11;
 const { alwaysDone, disablePush, enablePush, pushHeartbeat, pushStatus, setAlwaysDone } = __m16;
-const { setSpeechAuto, setSpeechHold, speechAutoOn, speechHoldOn, speechRecogCtor, speechSynthOK } = __m22;
-const { openSchedule } = __m39;
-const { openConnectionSheet, openRecovery, openSkinSheet, openThemeSheet, openVersionCheck, reloadApp } = __m27;
-const { openSession } = __m31;
+const { setSpeechAuto, setSpeechHold, speechAutoOn, speechHoldOn, speechRecogCtor, speechSynthOK } = __m23;
+const { openSchedule } = __m40;
+const { openConnectionSheet, openRecovery, openSkinSheet, openThemeSheet, openVersionCheck, reloadApp } = __m28;
+const { openSession } = __m32;
 
 async function renderSubPage(wrap) {
   const page = state.subPage || 'conn';
@@ -12494,13 +13159,13 @@ return { renderSettings, renderSubPage };
 })();
 
 // === src/views/subagent-view.js ===
-const __m41 = (() => {
+const __m42 = (() => {
 const { render } = __m0;
 const { state } = __m2;
 const { el } = __m3;
 const { sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
-const { SUB_META, goBackFromSubagent, interruptSubagent, loadSubagentMessages, renderChildMessage, subagentDuration } = __m29;
+const { SUB_META, goBackFromSubagent, interruptSubagent, loadSubagentMessages, renderChildMessage, subagentDuration } = __m30;
 
 function renderSubagentView(wrap) {
   const entry = state.subagent;
@@ -12562,7 +13227,7 @@ return { renderSubagentView };
 })();
 
 // === src/views/schedule.js ===
-const __m42 = (() => {
+const __m43 = (() => {
 const { render } = __m0;
 const { state } = __m2;
 const { el } = __m3;
@@ -12570,7 +13235,7 @@ const { toast } = __m4;
 const { fmtTime } = __m10;
 const { openSheet, sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
-const { SCHEDULE_FREQ_LABEL, createScheduleFromDraft, deleteSchedule, fmtScheduleAt, loadSchedule, loadScheduleDetail, openScheduleEdit, openScheduleNew, renderScheduleRow, scheduleAction, scheduleBasename, scheduleDeliveryRow, scheduleFrequencyDetail, scheduleHistoryRow, scheduleInput, scheduleLocalDate, scheduleRecentDeliveries, scheduleRow, scheduleSessionTitle, scheduleTargetText, scheduleTimeValue, scheduleWeekdayName, scheduleZone } = __m39;
+const { SCHEDULE_FREQ_LABEL, createScheduleFromDraft, deleteSchedule, fmtScheduleAt, loadSchedule, loadScheduleDetail, openScheduleEdit, openScheduleNew, renderScheduleRow, scheduleAction, scheduleBasename, scheduleDeliveryRow, scheduleFrequencyDetail, scheduleHistoryRow, scheduleInput, scheduleLocalDate, scheduleRecentDeliveries, scheduleRow, scheduleSessionTitle, scheduleTargetText, scheduleTimeValue, scheduleWeekdayName, scheduleZone } = __m40;
 
 function renderSchedule(wrap) {
   const data = state.schedule;
@@ -12805,13 +13470,13 @@ return { renderSchedule, renderScheduleDetail, renderScheduleNew };
 })();
 
 // === src/views/git.js ===
-const __m43 = (() => {
+const __m44 = (() => {
 const { render } = __m0;
 const { state } = __m2;
 const { el } = __m3;
 const { api } = __m6;
 const { headerEl } = __m11;
-const { refreshAll } = __m31;
+const { refreshAll } = __m32;
 
 async function openGit(workspaceId, title) {
   state.view = 'git';
@@ -12902,22 +13567,22 @@ const { openDrawer, paintOpenDrawer } = __m14;
 const { openFileDrawer } = __m15;
 const { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } = __m16;
 const { downloadHostFile, openHostPath } = __m20;
-const { loadTermAgents, newTerminal, termAgents, termToken } = __m21;
-const { cancelVoiceInput, primeSpeech, stopSpeak } = __m22;
-const { paintProg } = __m24;
-const { loadStopSummary } = __m25;
-const { createWorkspaceAt, loadRoots, openNewSessionSheet, openStats, reloadApp } = __m27;
-const { loadMessages, onFrame, openSession, refreshAll, subscribeDevice, subscribeSession } = __m31;
-const { renderPair } = __m32;
-const { renderList } = __m35;
-const { renderNewSession } = __m36;
-const { paint, paintSession, renderSession, repaintSessionKeepingScroll } = __m37;
-const { loadFiles, renderFiles } = __m38;
-const { renderSettings, renderSubPage } = __m40;
-const { renderSubagentView } = __m41;
-const { renderSchedule, renderScheduleDetail, renderScheduleNew } = __m42;
-const { openGit, renderGit } = __m43;
-const { consumePreviewResume, disposePreview, openPortPreview, renderPreview } = __m34;
+const { loadTermAgents, newTerminal, termAgents, termToken } = __m22;
+const { cancelVoiceInput, primeSpeech, stopSpeak } = __m23;
+const { paintProg } = __m25;
+const { loadStopSummary } = __m26;
+const { createWorkspaceAt, loadRoots, openNewSessionSheet, openStats, reloadApp } = __m28;
+const { loadMessages, onFrame, openSession, refreshAll, subscribeDevice, subscribeSession } = __m32;
+const { renderPair } = __m33;
+const { renderList } = __m36;
+const { renderNewSession } = __m37;
+const { paint, paintSession, renderSession, repaintSessionKeepingScroll } = __m38;
+const { loadFiles, renderFiles } = __m39;
+const { renderSettings, renderSubPage } = __m41;
+const { renderSubagentView } = __m42;
+const { renderSchedule, renderScheduleDetail, renderScheduleNew } = __m43;
+const { openGit, renderGit } = __m44;
+const { consumePreviewResume, disposePreview, openPortPreview, renderPreview } = __m35;
 
 function render() {
   // 离开会话就收掉朗读/录音，别在列表页还有声音
@@ -13158,7 +13823,7 @@ document.addEventListener('visibilitychange', () => {
       refreshAll().catch(() => {}).then(() => { consumePendingOpen(); });
       syncBadge();
       pushHeartbeat();
-      if (state.view === 'session') { loadMessages(); subscribeSession(); }
+      if (state.view === 'session' && !state.termPane) { loadMessages(); subscribeSession(); }
     })();
   }
 });

@@ -96,7 +96,7 @@ async function applyNetMode({ silent = false } = {}) {
   try { state.device?.close(); } catch {}
   subscribeDevice();
   refreshAll(true);
-  if (state.view === 'session') loadMessages();
+  if (state.view === 'session' && !state.termPane) loadMessages();
   return r;
 }
 

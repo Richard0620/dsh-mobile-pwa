@@ -12,6 +12,7 @@ import { loadSubagents } from './subagents.js';
 import { pushCard } from './queue-cards.js';
 import { acpOpenStream, acpToken, isAcpSession, loadAcpSessionData, loadAcpTasks } from './acp.js';
 import { loadModel } from './session-actions.js';
+import { cleanupTerminalSession } from './terminal-session.js';
 
 async function refreshAll(force=false) {
   const tok = state.token;
@@ -67,6 +68,7 @@ function openSession(s) {
   closeDrawer();
   stopSpeak();
   cancelVoiceInput();
+  cleanupTerminalSession(true);   // 从终端 Chat 切回宿主会话：停掉终端流/轮询，别串台
   state.autoReadPending = false;
   state.view = 'session';
   state.sessionId = s.sessionId;

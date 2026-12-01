@@ -410,6 +410,8 @@
   const prefPane = q.get('pane') || '';
   const EMBED = !!q.get('embed');
   const PCOMPOSER = !!q.get('pcomposer');
+  // PWA Chat 顶栏的「终端」逃生口：?view=term 只对本次加载生效，不写 localStorage
+  const forceTerm = q.get('view') === 'term';
   if (EMBED) document.getElementById('agp').classList.add('embed');
   if (PCOMPOSER) document.getElementById('agp').classList.add('pcomposer');
 
@@ -417,7 +419,7 @@
   let snap = null;
   let lastText = '';
   let busy = false;
-  let viewMode = localStorage.getItem('agents.view') || 'chat';
+  let viewMode = forceTerm ? 'term' : (localStorage.getItem('agents.view') || 'chat');
   let chatSig = '';
   let dshState = null;   // {exists, busy, messages, sessionId, ...} for the current pane
   let autoChatPane = '';
@@ -541,7 +543,7 @@
     renderNav();
     const me = panes().find((p) => p.pane_id === pane);
     await loadDsh();
-    if (EMBED && !currentAgent() && !dshActive() && viewMode === 'term' && autoChatPane !== pane) {
+    if (EMBED && !forceTerm && !currentAgent() && !dshActive() && viewMode === 'term' && autoChatPane !== pane) {
       autoChatPane = pane;
       viewMode = 'chat';
       localStorage.setItem('agents.view', 'chat');

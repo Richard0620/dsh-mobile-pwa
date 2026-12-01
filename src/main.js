@@ -268,7 +268,7 @@ document.addEventListener('visibilitychange', () => {
       refreshAll().catch(() => {}).then(() => { consumePendingOpen(); });
       syncBadge();
       pushHeartbeat();
-      if (state.view === 'session') { loadMessages(); subscribeSession(); }
+      if (state.view === 'session' && !state.termPane) { loadMessages(); subscribeSession(); }
     })();
   }
 });
