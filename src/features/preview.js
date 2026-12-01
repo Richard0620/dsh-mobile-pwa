@@ -1152,10 +1152,15 @@ function readyPage(p) {
     el('button', { class:'knob', type:'button', 'aria-label':'刷新预览', title:'刷新预览', html:REFRESH, onclick: reloadFrame }),
     el('button', { class:'knob bad', type:'button', 'aria-label':'关闭预览', title:'关闭预览', html:CLOSE, onclick: closePreview }));
 
+  // 常驻返回钮（左上角）：子页面里也能退回去。iframe 内有历史就后退一页，
+  // 否则退出到端口列表（✕ 才是彻底关闭，两者语义分开）。
+  const backCtl = el('div', { class:'pvback' },
+    el('button', { class:'knob', type:'button', 'aria-label':'返回上一页', title:'返回上一页', html:BACK, onclick: frameGoBack }));
+
   const gest = el('div', { class:'pvgest', text:'‹ 从屏幕左缘右滑关闭预览' });
 
-  stage.append(warn, frameWrap, veil, diag, ctl, gest, edgeStrip());
-  frameUi = { stage, warn, frameWrap, diag, diagList: diag.querySelector('.dl'), veil, gest, ctl };
+  stage.append(warn, frameWrap, veil, diag, backCtl, ctl, gest, edgeStrip());
+  frameUi = { stage, warn, frameWrap, diag, diagList: diag.querySelector('.dl'), veil, gest, ctl, backCtl };
 
   // 早期就把 listener 挂上：子资源 error 在 load 之前就发生，晚挂会漏
   frameProbe = setInterval(() => {
@@ -1210,6 +1215,22 @@ function reloadFrame() {
   const run = ++prepRun;
   p.ticketRetried = false;
   loadTicketFlow(p.port, run, false, false);
+}
+
+// 左上角常驻返回：iframe 内有历史就后退一页（子页面 → 上一页），
+// 已经是第一页就退回端口列表。彻底关闭仍然只有右上角的 ✕。
+function frameGoBack() {
+  const doc = safeDoc(frameEl);
+  try {
+    const win = doc && doc.defaultView;
+    if (win && win.history && win.history.length > 1) {
+      win.history.back();
+      return;
+    }
+  } catch {
+    /* 读不到 history（极端情况）就当没有历史 */
+  }
+  backToPorts();
 }
 
 function showGest(p) {
