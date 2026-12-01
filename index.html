@@ -1340,6 +1340,11 @@
     .pvbar i.a{width:60%;opacity:.5}
     .pvbar i.b{display:none}
   }
+/* 降噪提示：一行可点的灰字，把隐藏的内部服务展开/收起（默认藏在列表下面） */
+.pvnoise{display:block;width:100%;margin:10px 0 0;padding:11px 12px;border:0;border-radius:var(--r-bubble);
+  background:transparent;color:var(--dim);font:inherit;font-size:12px;line-height:1.4;text-align:center;
+  cursor:pointer;transition:background-color 140ms ease}
+.pvnoise:active{background:var(--bubble)}
 </style>
 </head>
 <body>
@@ -8399,9 +8404,27 @@ async function loadPorts(force) {
 }
 
 // 端口页的行：真实 .srow，标题是「端口 · 进程名」（等宽），副标是页面标题
-function portRows(ports) {
+// 降噪：临时端口段（≥49152）与 IDE/浏览器/agent 的内部服务默认不显示——它们几乎不可能是
+// 你要预览的网页，混在列表里只会把真正想点的那个挤下去。底部给一行「显示」可以展开。
+const NOISE_PROCESS = /agent-browser|language_server|antigravity|msedge|firefox|chrome/i;
+const EPHEMERAL_MIN = 49152;
+
+function isNoisePort(item) {
+  const port = Number(item.port);
+  if (port >= EPHEMERAL_MIN) return true;
+  const proc = String(item.process || '');
+  return Boolean(proc) && NOISE_PROCESS.test(proc);
+}
+
+function portRows(ports, showNoise) {
   const list = (ports || []).filter((x) => x && x.ok !== false && portOk(Number(x.port)));
-  return list.slice(0, MAX_ROWS);
+  const rows = [];
+  let hidden = 0;
+  for (const item of list) {
+    if (!showNoise && isNoisePort(item)) { hidden += 1; continue; }
+    rows.push(item);
+  }
+  return { rows: rows.slice(0, MAX_ROWS), hidden, total: list.length };
 }
 
 function portLabel(item) {
@@ -8417,7 +8440,7 @@ function portsPage(p) {
       el('h1', { text:'端口预览' }),
       el('div', { class:'sub2', text:'电脑上的 127.0.0.1 · 只读' })));
   const body = el('div', { class:'pvbody' });
-  const rows = portRows(p.ports);
+  const { rows, hidden, total } = portRows(p.ports, Boolean(p.showNoise));
   const hasList = rows.length > 0;
   const recents = readRecent();
 
@@ -8481,16 +8504,27 @@ function portsPage(p) {
     body.append(card);
   }
 
+  // 降噪提示：默认藏起来的内部服务，给一行能展开的入口（别让人以为列表不全）
+  if (!p.scanning && !p.enumError && total > 0 && (hidden > 0 || p.showNoise)) {
+    body.append(el('button', { class:'pvnoise', type:'button', onclick: () => { p.showNoise = !p.showNoise; render(); } },
+      el('span', { text: p.showNoise
+        ? '隐藏 IDE / 浏览器 / 临时端口的内部服务'
+        : '已隐藏 ' + hidden + ' 个内部服务（IDE / 浏览器 / 临时端口）' })));
+  }
+
   // 没结果（扫描结束、枚举成功、确实没有服务）：整块空态 + 能照抄的命令
   if (!p.scanning && !p.enumError && p.ports && !hasList) {
+    const onlyNoise = hidden > 0;
     body.append(el('div', { class:'pvzero' },
       el('div', { class:'pic', html:
         '<svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/>'
         + '<path d="M7 9.5l2.4 2.4L7 14.3M12 14.8h4.5"/></svg>' }),
-      el('h3', { text:'电脑上还没有服务在跑' }),
-      el('p', { text:'在电脑上起一个静态服务，这里就会自动出现' }),
-      el('code', { text:'python -m http.server 8000' }),
-      el('button', { class:'btn primary', type:'button', text:'手动输入端口', onclick: openManual })));
+      el('h3', { text: onlyNoise ? '没找到可预览的网页' : '电脑上还没有服务在跑' }),
+      el('p', { text: onlyNoise
+        ? '只找到 IDE / 浏览器这类内部服务，先把它们藏起来了'
+        : '在电脑上起一个静态服务，这里就会自动出现' }),
+      onlyNoise ? null : el('code', { text:'python -m http.server 8000' }),
+      el('button', { class: onlyNoise ? 'btn' : 'btn primary', type:'button', text:'手动输入端口', onclick: openManual })));
   }
 
   // 底部折叠区：手动兜底（扫描中也能点）

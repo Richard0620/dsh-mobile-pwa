@@ -225,3 +225,8 @@
     .pvbar i.a{width:60%;opacity:.5}
     .pvbar i.b{display:none}
   }
+/* 降噪提示：一行可点的灰字，把隐藏的内部服务展开/收起（默认藏在列表下面） */
+.pvnoise{display:block;width:100%;margin:10px 0 0;padding:11px 12px;border:0;border-radius:var(--r-bubble);
+  background:transparent;color:var(--dim);font:inherit;font-size:12px;line-height:1.4;text-align:center;
+  cursor:pointer;transition:background-color 140ms ease}
+.pvnoise:active{background:var(--bubble)}
