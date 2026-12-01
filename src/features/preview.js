@@ -23,6 +23,10 @@ const RECENT_KEY = 'dsh.preview.recent';
 const AUTO_RELOAD_KEY = 'dsh.preview.autoReloaded';
 const TICKET_PATH = '/api/mobile/v1/preview-ticket';
 const PREVIEW_PREFIX = '/api/mobile/v1/preview/';
+// 预览环境部署在子路径（如 /preview/f13/），SW 的 scope 只覆盖那个子路径，
+// iframe 用绝对 /api/... 会落在 scope 外 → 没人补 x-dsh-instance → 中转回 404 not found。
+// 所以 iframe/预检一律走 scope 内的相对前缀，由 SW 重写成 /api/mobile/v1/preview/<ticket>/ 再补头。
+const PREVIEW_FRAME_SEG = '__preview/';
 const COMMON_PORTS = [8000, 5173, 3000, 8080];
 const MAX_ROWS = 7;
 const MAX_RECENT = 5;
@@ -57,6 +61,23 @@ const pv = () => state.preview;
 const isLive = () => state.view === 'preview' && !!state.preview;
 const runOk = (run) => isLive() && run === prepRun;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// app 根：location.pathname 去掉最后一段（'/' 或 '/preview/f13/'）。
+function appRootPath() {
+  try { return location.pathname.replace(/[^/]*$/, '') || '/'; } catch { return '/'; }
+}
+
+// iframe / 首帧预检的地址：生产 → /__preview/<ticket>/；预览环境 → /preview/f13/__preview/<ticket>/
+function previewFrameSrc(ticket) {
+  return appRootPath() + PREVIEW_FRAME_SEG + encodeURIComponent(ticket) + '/';
+}
+
+// 页面里算不算「预览内部地址」：兼容生产 /api/... 与预览环境 <root>__preview/... 两种形状
+function isPreviewPath(pathname) {
+  if (!pathname) return false;
+  if (pathname.startsWith(PREVIEW_PREFIX)) return true;
+  try { return pathname.startsWith(appRootPath() + PREVIEW_FRAME_SEG); } catch { return false; }
+}
 
 function portOk(n) {
   return Number.isInteger(n) && n >= 1 && n <= 65535;
@@ -752,7 +773,8 @@ async function loadTicketFlow(port, run, retried, quiet) {
   }
   if (!runOk(run)) return;
   p.ticket = ticket;
-  const src = PREVIEW_PREFIX + encodeURIComponent(ticket) + '/';
+  // 走 SW scope 内的相对前缀（生产/预览环境都能被 SW 接管；见 previewFrameSrc 的注释）
+  const src = previewFrameSrc(ticket);
 
   // 首帧预检：同源 fetch（也走 SW），只为拿状态码 / x-preview-error 决定落哪个失败页。
   // iframe 自己还会再拉一次（含子资源），所以这里拿到结果就把 body 取消，别白下整页。
@@ -778,7 +800,32 @@ async function loadTicketFlow(port, run, retried, quiet) {
 
   const code = String(res.headers.get('x-preview-error') || '').trim();
   const status = res.status;
-  try { if (res.body) res.body.cancel(); } catch {}
+
+  // SW 没拿到实例号时会给响应打标：请求其实没到宿主，不能当正常页面
+  if (res.headers.get('x-preview-no-instance') === '1') {
+    try { if (res.body) res.body.cancel(); } catch {}
+    failKind('noinstance', port);
+    return;
+  }
+
+  // SW 没接管 __preview/ 前缀时，请求会落到静态服务器/中转，回一个纯文本 404「not found」。
+  // 这不是「端口没监听」，也不是目标页的 404，必须单独给「请求没到宿主」的文案。
+  if (status === 404) {
+    try {
+      const ct = String(res.headers.get('content-type') || '');
+      if (/html/i.test(ct)) {
+        try { if (res.body) res.body.cancel(); } catch {}
+      } else {
+        const bodyText = (await res.text()).trim();
+        if (/^not found$/i.test(bodyText)) {
+          failKind('noinstance', port);
+          return;
+        }
+      }
+    } catch {}
+  } else {
+    try { if (res.body) res.body.cancel(); } catch {}
+  }
 
   // 401 / 票类错误：首帧静默重发一次券，第二次才落失败页
   if (status === 401 || /ticket|unknown/.test(code)) {
@@ -858,6 +905,13 @@ function buildError(kind, port, extra) {
         foot: '确认手机和电脑还在一起、DSH 还在跑',
         retry: true, alt: true,
       };
+    case 'noinstance':
+      return {
+        kind, badge:'✕', title:'请求没到宿主',
+        why: '预览环境的 Service Worker 没接管到这个地址\n实例号缺失，中转直接回了 not found',
+        foot: '点重试会重新准备一次（重发实例号）；一直这样说明这个预览环境的 SW 还是旧的',
+        retry: true, alt: false,
+      };
     case 'sw':
       return {
         kind, badge:'!', title:'这个浏览器开不了预览',
@@ -904,7 +958,8 @@ function retryFromFail() {
   const p = pv();
   if (!p || !p.error) return;
   if (!p.error.retry) return;
-  if (p.error.kind === 'sw' || !navigator.serviceWorker || !navigator.serviceWorker.controller) {
+  if (p.error.kind === 'sw' || p.error.kind === 'noinstance'
+      || !navigator.serviceWorker || !navigator.serviceWorker.controller) {
     prepare(p.port || 0);
     return;
   }
@@ -1183,6 +1238,9 @@ function onFrameLoad() {
 
 function detectProxyError(doc) {
   try {
+    // 兜底：SW 没接管时 iframe 里会是中转/静态服务器的纯文本 404「not found」
+    const body = doc.body ? String(doc.body.textContent || '').trim() : '';
+    if (/^not found$/i.test(body)) return { kind:'noinstance', code:'not-found' };
     if (String(doc.title || '').trim() !== '端口预览') return null;
     const codeEl = doc.querySelector('main code') || doc.querySelector('code');
     const code = codeEl ? String(codeEl.textContent || '').trim() : '';
@@ -1203,7 +1261,7 @@ async function silentReissue(p) {
     const d = await api(TICKET_PATH, { method:'POST', body: { port: p.port } });
     if (!p || !isLive() || !d || !d.ticket) throw new Error('宿主没有返回 ticket');
     p.ticket = String(d.ticket);
-    p.frameSrc = PREVIEW_PREFIX + encodeURIComponent(p.ticket) + '/';
+    p.frameSrc = previewFrameSrc(p.ticket);
     p.frameLoaded = false;
     p.diag = [];
     p.warnOn = false;
@@ -1252,7 +1310,7 @@ function onFrameClick(e) {
     return;
   }
   // 同源但不在预览前缀里：同样等于打到站点根
-  if (!url.pathname.startsWith(PREVIEW_PREFIX)) {
+  if (!isPreviewPath(url.pathname)) {
     e.preventDefault();
     toast('预览只支持相对路径');
     return;
@@ -1308,14 +1366,35 @@ function askLeave(href, host) {
 }
 
 // ---------------------------------------------------------------- 资源 404 探针
-function shortenUrl(raw) {
+// 去掉预览前缀，只露页面里的路径。两种形状都要认：
+//   生产：      /api/mobile/v1/preview/<ticket>/assets/x.png
+//   预览环境：  /preview/f13/__preview/<ticket>/assets/x.png（根随部署变）
+function stripPreviewPrefix(path) {
+  let m = /^\/api\/mobile\/v1\/preview\/[^/]+\/(.*)$/.exec(path);
+  if (m) return '/' + m[1];
+  m = /(?:^|\/)__preview\/[^/]+\/(.*)$/.exec(path);
+  if (m) return '/' + m[1];
+  return path;
+}
+
+// iframe 里的元素给的是相对地址时要对 iframe 的 baseURI 解析，不能拿父页面 location 解
+function resolveResourceUrl(raw) {
   const s = String(raw || '');
+  if (!s) return '';
+  try {
+    const base = frameDoc && frameDoc.baseURI ? frameDoc.baseURI : location.href;
+    return new URL(s, base).href;
+  } catch {
+    return s;
+  }
+}
+
+function shortenUrl(raw) {
+  const s = resolveResourceUrl(raw);
   if (!s || /^data:|^blob:/i.test(s)) return '';
   try {
     const url = new URL(s, location.href);
-    let path = url.pathname + (url.search || '');
-    // 去掉 /api/mobile/v1/preview/<ticket>/ 前缀，只露页面里的路径
-    path = path.replace(/^\/api\/mobile\/v1\/preview\/[^/]+\//, '/');
+    let path = stripPreviewPrefix(url.pathname) + (url.search || '');
     return path.length > 64 ? path.slice(0, 61) + '…' : path;
   } catch {
     return s.slice(0, 64);
