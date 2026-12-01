@@ -3,7 +3,7 @@
 ```powershell
 cd D:\Vibe\PWA\pwa-l\preview-bundle
 node test/host.mjs       # 宿主侧 48 条
-node test/sw.mjs         # Service Worker 15 条
+node test/sw.mjs         # Service Worker 22 条
 ```
 
 都是普通 Node ESM 脚本（Node 18+，实测 v24.10.0），只用 `node:assert` / `node:http` /
@@ -50,6 +50,12 @@ node test/sw.mjs         # Service Worker 15 条
 
 - 预览前缀（含子路径）被拦截，并补 `x-dsh-instance` + `Authorization: Bearer`；
   `/api/mobile/v1/preview/ports`（UI 的地址列表）也走这条前缀，同样补头、不缓存；
+- **scope 内 `__preview/` 入口**：生产 scope（`/`）下 `/__preview/<ticket>/x.js` 被改写；
+  把 `self.registration.scope` 改成 `https://dsh.example/preview/f13/` 后，
+  `/preview/f13/__preview/<ticket>/x.js`、文档根、带 query 三种请求都被改写成
+  `/api/mobile/v1/preview/<ticket>/...` 并补头；scope 内 `__previewx` 不被误改写；
+  同一 scope 下生产用的绝对 `/api/mobile/v1/preview/...` 仍被拦截（两条规则不互吞）；
+  `__preview/` 的 POST 原样放行；
 - 页面请求里自带的旧头会被最新凭据覆盖；
 - `postMessage({type:'preview-credentials'})` 写入 IDB（key `current`），token 变了能覆盖，
   回执 `preview-credentials-ack`；空串 = 清除；

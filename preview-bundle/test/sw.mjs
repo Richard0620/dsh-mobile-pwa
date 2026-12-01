@@ -110,7 +110,7 @@ const self = {
     matchAll: async () => [],
   },
   skipWaiting: async () => {},
-  registration: { showNotification: async () => {} },
+  registration: { scope: 'https://dsh.example/', showNotification: async () => {} },
 }
 
 const caches = {
@@ -281,6 +281,86 @@ check('预览前缀的请求从不写缓存（caches 里没有预览 URL）', ()
     assert.equal(cacheWrites.filter((entry) => entry.url.includes('/preview/ports')).length, 0)
   })
 }
+
+// 7c) 生产 scope（/）下，根上的 __preview/ 也要能被拦截并改写。
+{
+  const request = new Request('https://dsh.example/__preview/abc/x.js')
+  const { responded } = dispatchFetch(request)
+  await responded
+  const call = fetchCalls.at(-1)
+  check('生产 scope(/): /__preview/<ticket>/x.js 也被改写并补头', () => {
+    assert.equal(call.url, 'https://dsh.example/api/mobile/v1/preview/abc/x.js')
+    assert.equal(call.headers['x-dsh-instance'], 'iid-3')
+    assert.equal(call.headers['authorization'], 'Bearer tok-3')
+  })
+}
+
+// 7d) 预览环境：SW 注册在 /preview/f13/ 时，iframe 走 scope 内 __preview/ 前缀，
+//     SW 把它改写成宿主的绝对前缀再补头（生产用的绝对前缀规则继续保留）。
+{
+  self.registration.scope = 'https://dsh.example/preview/f13/'
+  const request = new Request('https://dsh.example/preview/f13/__preview/abc/x.js')
+  const { responded } = dispatchFetch(request)
+  await responded
+  const call = fetchCalls.at(-1)
+  check('预览 scope：/preview/f13/__preview/<ticket>/x.js → /api/.../<ticket>/x.js + 补头', () => {
+    assert.equal(call.url, 'https://dsh.example/api/mobile/v1/preview/abc/x.js')
+    assert.equal(call.headers['x-dsh-instance'], 'iid-3')
+    assert.equal(call.headers['authorization'], 'Bearer tok-3')
+    assert.equal(cacheWrites.filter((entry) => entry.url.includes('/__preview/')).length, 0)
+  })
+}
+
+{
+  const request = new Request('https://dsh.example/preview/f13/__preview/abc/')
+  const { responded } = dispatchFetch(request)
+  await responded
+  const call = fetchCalls.at(-1)
+  check('预览 scope：文档根 /preview/f13/__preview/<ticket>/ → /api/.../<ticket>/', () => {
+    assert.equal(call.url, 'https://dsh.example/api/mobile/v1/preview/abc/')
+  })
+}
+
+{
+  const request = new Request('https://dsh.example/preview/f13/__preview/abc/echo?x=1&y=2')
+  const { responded } = dispatchFetch(request)
+  await responded
+  const call = fetchCalls.at(-1)
+  check('预览 scope：query 原样带到改写后的 URL', () => {
+    assert.equal(call.url, 'https://dsh.example/api/mobile/v1/preview/abc/echo?x=1&y=2')
+  })
+}
+
+{
+  const request = new Request('https://dsh.example/api/mobile/v1/preview/abc/style.css')
+  const { responded } = dispatchFetch(request)
+  await responded
+  const call = fetchCalls.at(-1)
+  check('预览 scope 下生产用的绝对前缀仍被拦截（两条规则不互吞）', () => {
+    assert.equal(call.url, 'https://dsh.example/api/mobile/v1/preview/abc/style.css')
+    assert.equal(call.headers['x-dsh-instance'], 'iid-3')
+    assert.equal(call.headers['authorization'], 'Bearer tok-3')
+  })
+}
+
+{
+  const post = new Request('https://dsh.example/preview/f13/__preview/abc/x', { method: 'POST', body: '1' })
+  const { respondedCount } = dispatchFetch(post)
+  check('__preview/ 只处理 GET/HEAD：POST 原样放行', () => assert.equal(respondedCount, 0))
+}
+
+{
+  // scope 仍是 /preview/f13/：这条会被外壳缓存分支接住，但**不能**被改写成预览请求。
+  const request = new Request('https://dsh.example/preview/f13/__previewx/abc')
+  const { responded } = dispatchFetch(request)
+  await responded
+  const call = fetchCalls.at(-1)
+  check('__previewx 不被改写成预览请求（前缀边界）', () => {
+    assert.equal(call.url, 'https://dsh.example/preview/f13/__previewx/abc')
+  })
+}
+
+self.registration.scope = 'https://dsh.example/'
 
 // 8) 前缀边界：不能误伤 /api/mobile/v1/previewx 和 preview-ticket
 for (const [label, url] of [

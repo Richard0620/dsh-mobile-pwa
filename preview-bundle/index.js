@@ -78,8 +78,9 @@
  *
  * - 剥 `x-frame-options`、`content-security-policy`（report-only 也剥）：目标页自己带
  *   `DENY` / `frame-ancestors 'none'` 时，不剥就是白屏。
- * - `content-type: text/html` 时在 `<head>` 后注入
- *   `<base href="/api/mobile/v1/preview/<ticket>/">`；没有 `<head>` 就放最前面（尽力而为）。
+ * - `content-type: text/html` 时在 `<head>` 后注入 **`<base href="./">`**（相对 base）：
+ *   页面里的相对资源就会解析到 iframe 当前地址（生产 `/api/mobile/v1/preview/<ticket>/`，
+ *   预览环境 `/preview/f13/__preview/<ticket>/`），再由 SW 补头/改写。没有 `<head>` 就放最前面。
  *   HTML 最多缓冲默认 2MiB，超过就原样流式回写（不注入），逐块 pipe，不整包缓冲。
  * - 请求侧剥掉 `accept-encoding`：让上游一定回明文，注入不会踩 gzip。若上游仍然自行
  *   压缩（无视 accept-encoding），能解的（gzip/deflate/br）先解再注入；解不开的就把
@@ -90,8 +91,8 @@
  * ## 已知边界（P1 不做）
  *
  * - 不转发写请求（Vite 的 HMR/WS 不保证）。
- * - 只对**相对路径**有效：`/app.js` 这种根绝对路径会打到站点根（见 REPORT §4.4）。
- * - 嵌套页面也用 ticket 根做 `<base>`（任务规定的形状），子目录页面里的相对资源会指错。
+ * - 只对**相对路径**有效：`<script src="/app.js">` 这种根绝对路径会打到站点根（Caddy）。
+ *   `<base href="./">` 是相对 base，嵌套子目录页面里的相对资源能正确解析（不再固定指 ticket 根）。
  * - 不做端口白名单，不做域名/私网目标。
  */
 
@@ -1194,7 +1195,9 @@ function createGateway(ctx, config = {}) {
         const wire = Buffer.concat(chunks)
         try {
           const decoded = decoder ? decoder(wire) : wire
-          const injected = Buffer.from(injectBase(decoded.toString('utf8'), `${PREFIX}/${ticket}/`), 'utf8')
+          // 相对 base：生产（/api/mobile/v1/preview/<ticket>/）与预览
+          // （/preview/f13/__preview/<ticket>/）都能用；绝对 base 只对生产成立。
+          const injected = Buffer.from(injectBase(decoded.toString('utf8'), './'), 'utf8')
           delete outHeaders['content-encoding']
           delete outHeaders['etag']
           outHeaders['content-length'] = String(injected.length)

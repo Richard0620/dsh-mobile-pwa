@@ -235,9 +235,11 @@ if (d.enumError) {
 
 - 剥 `x-frame-options`、`content-security-policy`、`content-security-policy-report-only`；
 - 加 `x-preview-proxy: dsh-mobile-port-preview`（便于确认请求真的走了反代）；
-- `content-type: text/html` 时在 `<head>` 后注入
-  `<base href="/api/mobile/v1/preview/<ticket>/">`，重算 `content-length`、删 `etag`；
-  没有 `<head>` 就放最前面（尽力而为）；
+- `content-type: text/html` 时在 `<head>` 后注入 **`<base href="./">`**（相对 base），
+  重算 `content-length`、删 `etag`；没有 `<head>` 就放最前面（尽力而为）。
+  相对 base 让页面里的相对资源解析到 iframe 当前地址——生产是
+  `/api/mobile/v1/preview/<ticket>/`，预览环境是 `/preview/f13/__preview/<ticket>/`，
+  两边都不需要知道绝对前缀（绝对 `/api/...` base 在预览 scope 里会被中转 404）；
 - HTML 超过 `maxHtmlBytes`、或无正文状态码（HEAD/204/304）时不注入；
 - 上游若无视 `accept-encoding` 仍压缩：gzip/deflate/br 先解再注入，并把 `content-encoding`
   去掉；**认不出的编码就连 `content-encoding` 一起原样转发**（绝不剥头转发压缩字节）；
@@ -248,7 +250,7 @@ if (d.enumError) {
 
 ## 7. 配套的 PWA 侧契约（本 bundle 只负责宿主侧）
 
-`sw.js` 里已加好（只影响 `/api/mobile/v1/preview` 前缀，缓存策略一行没动）：
+`sw.js` 里已加好（只影响 `/api/mobile/v1/preview` 与 `<scope>__preview/` 两条入口，缓存策略一行没动）：
 
 ```js
 // 页面在拿到 / 切换实例凭据后发一次；token 变了再发一次即可覆盖；退出登录发两个空串
@@ -264,13 +266,16 @@ UI 侧（另一个分支）要做的：
    按 §2.1 的字段区分空列表与 `enumError`；用户点某一条再去发 ticket；
 2. `POST /api/mobile/v1/preview-ticket`，body `{port}`，**用现有的 `api()` 发**
    （它会带 `authorization: Bearer` 与 `x-dsh-instance`，正是 oracle 要的凭据）；
-3. iframe 用同源 URL `/api/mobile/v1/preview/<ticket>/`，**不要加 `sandbox`**
-   （沙箱会变不透明源，SW 与 cookie 都不生效）；
+3. iframe 用**相对 SW scope 的 URL**，**不要加 `sandbox`**（沙箱会变不透明源，SW 与 cookie 都不生效）：
+   - 生产（scope `/`）：`/api/mobile/v1/preview/<ticket>/`；
+   - 预览环境（scope `/preview/f13/`）：`/preview/f13/__preview/<ticket>/`，
+     即 `new URL('__preview/' + ticket + '/', registration.scope)`。
+   SW 会把 scope 内 `__preview/` 改写成宿主的绝对前缀再补 `x-dsh-instance`；
+   **必须在 scope 内**，否则 SW 拦不到，中转直接 404 `not found`；
 4. 打开前 `await navigator.serviceWorker.ready` 且 `navigator.serviceWorker.controller` 非空，
    否则提示「刷新一次」。**没有 SW 就没有 `x-dsh-instance`，中转直接 404 `not found`** ——
    提示文案要写清楚，别让人以为是 dev server 挂了；
 5. 页面先把 `{instanceId, token}` postMessage 给 SW，再调 `ports` / 建 iframe。
-   `/preview/ports` 也在这条前缀下，所以 SW 已经会补头，**不需要再改 `sw.js`**。
 
 ---
 
@@ -279,7 +284,7 @@ UI 侧（另一个分支）要做的：
 ```powershell
 cd D:\Vibe\PWA\pwa-l\preview-bundle
 node test/host.mjs     # 48 条：路由 / ticket / 反代改写 / 端口枚举 / 黑名单 / 跨平台解析 / 性能 / 并发
-node test/sw.mjs       # 15 条：SW 只拦预览前缀、补两个头、绝不写缓存、其它请求照旧
+node test/sw.mjs       # 22 条：SW 拦两条入口（绝对前缀 / scope 内 __preview）、补头、改写、绝不写缓存
 npm test               # 两个都跑（没有外部依赖）
 ```
 
@@ -315,7 +320,10 @@ curl.exe -s -i "$base/api/mobile/v1/preview/$t/"
   （宿主 webServer 的 upgrade 表是精确路径，`.../preview/<t>/ws` 没有属主）。
 - 只对**相对路径**有效：`<script src="/app.js">` 这种根绝对路径会打到站点根（Caddy），
   不在本前缀内——这是 REPORT §4.4 / §5 的已知限制。
-- `<base>` 固定指到 ticket 根（任务规定的形状），嵌套子目录页面里的相对资源会指错。
+- `<base href="./">` 是相对 base：生产与预览 scope 都成立，嵌套子目录页面里的相对资源也能
+  正确解析；但页面若自己做 `history.pushState('/login')` 这类根绝对跳转仍会跳出前缀。
+- 预览环境（SW scope `/preview/f13/`）必须让 iframe 地址留在 scope 内
+  （`<scope>__preview/<ticket>/`），否则 SW 拦不到、中转 404。
 - 不支持 `host` 参数：目标固定 `127.0.0.1` / `::1`（双栈依次试，macOS 上 Vite 只监听 `::1`）。
 - 不做端口白名单（只做黑名单）、不开放私网/域名。
 - 端口枚举只看 `127.0.0.1 / 0.0.0.0 / ::1 / ::`，且 `port < 1024` 一律不返回；

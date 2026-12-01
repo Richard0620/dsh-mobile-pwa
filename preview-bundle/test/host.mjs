@@ -385,12 +385,13 @@ check('同一 ticket 连续 5 个子资源请求全部 200（复用语义）', (
 })
 
 const page = await request(previewUrl(A.host, ticket, '/'))
-check('HTML 在 <head> 后注入 <base href="/api/mobile/v1/preview/<ticket>/">', () => {
+check('HTML 在 <head> 后注入相对 <base href="./">（生产/预览 scope 都成立）', () => {
   assert.equal(page.status, 200)
   const html = text(page)
-  const expected = `<head><base href="/api/mobile/v1/preview/${ticket}/">`
+  const expected = '<head><base href="./">'
   assert.ok(html.includes(expected), `应包含 ${expected}`)
   assert.ok(html.indexOf(expected) < html.indexOf('</head>'))
+  assert.ok(!html.includes(`href="/api/mobile/v1/preview/${ticket}/"`), '不应再注入绝对 base')
   assert.equal(Number(page.headers['content-length']), page.body.length, 'content-length 应重算')
   assert.match(String(page.headers['content-type']), /^text\/html/)
 })
@@ -437,9 +438,9 @@ check('上游 500 原样透传', () => {
 })
 
 const noHead = await request(previewUrl(A.host, ticket, '/no-head.html'))
-check('没有 <head> 的 HTML：base 放最前面（尽力而为）', () => {
+check('没有 <head> 的 HTML：base 放最前面（相对 base）', () => {
   assert.equal(noHead.status, 200)
-  assert.ok(text(noHead).startsWith(`<base href="/api/mobile/v1/preview/${ticket}/">`))
+  assert.ok(text(noHead).startsWith('<base href="./">'))
 })
 
 const locked = await request(previewUrl(A.host, ticket, '/headers.html'))
@@ -460,7 +461,7 @@ check('上游无视 accept-encoding 仍 gzip：解压后注入，响应不再带
   assert.equal(gz.status, 200)
   assert.equal(gz.headers['content-encoding'], undefined)
   const html = text(gz)
-  assert.ok(html.includes(`<base href="/api/mobile/v1/preview/${ticket}/">`))
+  assert.ok(html.includes('<base href="./">'))
   assert.ok(html.includes('gzip 页面'))
   assert.equal(Number(gz.headers['content-length']), gz.body.length)
 })

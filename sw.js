@@ -19,6 +19,8 @@ const LAST_PUSH_KEY = './__last-push';
 
 // F13 端口预览（只影响下面这一条前缀，见文件末尾「端口预览」一节）
 const PREVIEW_PATH = '/api/mobile/v1/preview';
+/** 预览环境（SW scope 是 /preview/f13/）iframe 用的 scope 内前缀标记。 */
+const PREVIEW_RELATIVE_MARKER = '__preview/';
 const PREVIEW_CREDS_DB = 'dsh-preview';
 const PREVIEW_CREDS_STORE = 'preview-creds';
 const PREVIEW_CREDS_KEY = 'current';
@@ -40,10 +42,22 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
-  // F13 端口预览：只认这一条前缀（含其子路径），补头后直通；绝不过缓存。
-  if (url.pathname === PREVIEW_PATH || url.pathname.startsWith(PREVIEW_PATH + '/')) {
-    e.respondWith(previewProxyFetch(e.request));
-    return;
+  // F13 端口预览：iframe 的文档与子资源都是 GET/HEAD，才需要补头。
+  if (e.request.method === 'GET' || e.request.method === 'HEAD') {
+    // 预览环境：SW scope 可能是 /preview/f13/，iframe 用 scope 内的
+    // <scope>__preview/<ticket>/<path>；这里改写成宿主的绝对前缀，再复用同一个
+    // previewProxyFetch（补头 / 404 / 网络错误兜底全部不变）。
+    const inScopePrefix = previewScopePath() + PREVIEW_RELATIVE_MARKER;
+    if (url.pathname.startsWith(inScopePrefix)) {
+      const rest = url.pathname.slice(inScopePrefix.length) + url.search;
+      e.respondWith(previewProxyFetch(e.request, new URL(PREVIEW_PATH + '/' + rest, url.origin).href));
+      return;
+    }
+    // 生产：直接访问绝对前缀（保留旧入口；和上面这条互不吞）
+    if (url.pathname === PREVIEW_PATH || url.pathname.startsWith(PREVIEW_PATH + '/')) {
+      e.respondWith(previewProxyFetch(e.request));
+      return;
+    }
   }
   // API / 推送 / 配对 / 流式一律直通网络（绝不缓存，绝不吃掉 SSE）
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/push/')
@@ -63,12 +77,18 @@ self.addEventListener('fetch', (e) => {
 });
 
 // ---------------------------------------------------------------- 端口预览
-/* 【只影响 /api/mobile/v1/preview 这一条前缀】
+/* 【只影响 /api/mobile/v1/preview 与 <scope>__preview/ 两条入口】
    为什么必须由 SW 补头：中转 dsh-relay 只按 x-dsh-instance 选路、不看路径，而 iframe 的
    文档请求与 css/js/png 子资源请求都发不出自定义头。宿主侧的反代路由
    （preview-bundle）自己认 ticket，但请求得先能穿过中转 —— 这一步只能靠 SW。
 
-   这里只做三件事：读凭据 → 克隆请求补两个头 → fetch。**不写缓存、不碰 caches**；
+   两条入口：
+   1. 生产：绝对路径 /api/mobile/v1/preview/<ticket>/...（scope 是 /，拦得到）；
+   2. 预览：SW 注册在 /preview/f13/ 时拦不到 /api/*，所以 iframe 改走 scope 内相对前缀
+      <scope>__preview/<ticket>/...，SW 在这里把它改写成 /api/mobile/v1/preview/<ticket>/...
+      再补头。两条规则互不吞，且都只处理 GET/HEAD。
+
+   这里只做三件事：读凭据 → 克隆/改写请求补两个头 → fetch。**不写缓存、不碰 caches**；
    其它 /api/、/push/、/__lan_pair、/agents/ 与静态外壳的原有逻辑一行没动。
 
    凭据协议（页面 → SW）：
@@ -78,6 +98,16 @@ self.addEventListener('fetch', (e) => {
    SW 回执：{ type: 'preview-credentials-ack', ok, at }。
    注意：首次安装时 SW 还没 claim 当前页（controller 为空），此时 iframe 不会被拦——
    页面应 await navigator.serviceWorker.ready 并检查 controller，没有就提示刷新一次。 */
+
+/** 当前 SW 的 scope 路径（生产 `/`，预览 `/preview/f13/`），保证以 `/` 结尾。 */
+function previewScopePath() {
+  try {
+    const scope = new URL(self.registration.scope).pathname;
+    return scope.endsWith('/') ? scope : scope + '/';
+  } catch {
+    return '/';
+  }
+}
 
 function openPreviewCredsDb() {
   return new Promise((resolve, reject) => {
@@ -137,8 +167,13 @@ async function writePreviewCreds(instanceId, token) {
   finally { try { db.close(); } catch {} }
 }
 
-/** 给预览请求补 x-dsh-instance + Authorization，然后直接 fetch（不缓存）。 */
-async function previewProxyFetch(request) {
+/**
+ * 给预览请求补 x-dsh-instance + Authorization，然后直接 fetch（不缓存）。
+ * @param {Request} request 浏览器发来的（scope 内）请求
+ * @param {string} [targetUrl] 需要改写的绝对地址（预览环境的 __preview/ 入口）；
+ *   不传就按原 URL 发（生产绝对前缀）。
+ */
+async function previewProxyFetch(request, targetUrl) {
   const creds = await readPreviewCreds();
   const headers = new Headers(request.headers);
   if (creds && creds.instanceId) headers.set('x-dsh-instance', creds.instanceId);
@@ -147,7 +182,14 @@ async function previewProxyFetch(request) {
   let forwarded = request;
   try {
     // iframe 的文档/子资源都是 GET/HEAD，克隆成带新头的请求是安全的。
-    forwarded = new Request(request, { headers });
+    forwarded = targetUrl === undefined
+      ? new Request(request, { headers })
+      : new Request(targetUrl, {
+        method: request.method,
+        headers,
+        redirect: 'follow',
+        credentials: request.credentials,
+      });
   } catch {}
 
   let response;
