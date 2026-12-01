@@ -1294,6 +1294,15 @@
   window.addEventListener('message', (ev) => {
     if (ev.origin !== location.origin) return;
     const d = ev.data || {};
+    if (d.type === 'agents-compose') {
+      if (typeof d.text === 'string' && d.text) {
+        const cur = taText();
+        taSet(cur ? cur + ' ' + d.text : d.text);
+        const el = $('#txt');
+        if (el) { try { el.focus(); } catch {} }
+      }
+      return;
+    }
     if (d.type === 'agents-send') { if (typeof d.text === 'string') send(d.text); return; }
     if (d.type === 'agents-stop') { stopDsh(); return; }
     if (d.type !== 'agents-token' || typeof d.token !== 'string' || !d.token) return;

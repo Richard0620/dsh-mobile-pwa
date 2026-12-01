@@ -92,7 +92,8 @@
   .offbar.on{transform:none}
 
   /* 右侧文件面板 */
-  .rpanel-mask{position:fixed;inset:0;z-index:1000;background:rgba(10,11,13,.36);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);display:flex;
+  /* 必须高于 .termoverlay（1200）：从终端打开文件面板时遮罩/面板不能被浮层盖住 */
+  .rpanel-mask{position:fixed;inset:0;z-index:1300;background:rgba(10,11,13,.36);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);display:flex;
     justify-content:flex-end;opacity:0;transition:opacity 220ms ease}
   .rpanel-mask.on{opacity:1}
   /* 和左侧会话抽屉保持同一套尺寸/阴影/行样式 */
@@ -128,7 +129,8 @@
   .rproot.on{color:var(--accent-fg);background:var(--accent);border-color:var(--accent)}
 
   /* 全屏文件查看器：跟随当前皮肤（纸面 / 碳黑），不再恒深色 */
-  .viewer{position:fixed;inset:0;z-index:1100;background:var(--bg);color:var(--fg);
+  /* 文件查看器要盖在文件面板（1300）之上，否则从抽屉里点开文件会被遮挡 */
+  .viewer{position:fixed;inset:0;z-index:1400;background:var(--bg);color:var(--fg);
     display:flex;flex-direction:column}
   .viewer .vtitle{color:var(--fg)}
   .viewer .vmeta{color:var(--dim)}
@@ -176,7 +178,7 @@
   .vbody .vline.hit{background:rgba(255,214,0,.22)}
 
   /* 左侧抽屉（独立于 .mask，避免被 .mask 的 flex-end/center 拉歪） */
-  .drawer-mask{position:fixed;inset:0;z-index:999;background:rgba(10,11,13,.36);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);
+  .drawer-mask{position:fixed;inset:0;z-index:1300;background:rgba(10,11,13,.36);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);
     display:flex;align-items:stretch;justify-content:flex-start;opacity:0;transition:opacity 220ms ease}
   .drawer-mask.on{opacity:1}
   .drawer{width:86%;max-width:360px;height:100%;max-height:100%;background:var(--bg);

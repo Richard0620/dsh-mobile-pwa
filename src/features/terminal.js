@@ -31,6 +31,22 @@ function parseTermSnapshot(j) {
   });
 }
 
+// 打开终端浮层时按 paneId 重新对齐一次 cwd：列表快照可能过期，
+// 新建 tab 后也可能还没走到 loadTermAgents。取不到就保留调用方给的提示值。
+async function resolvePaneCwd(paneId) {
+  const tk = termToken();
+  if (!tk || !paneId) return '';
+  try {
+    const r = await fetch('/agents/snapshot', { headers: { Authorization: 'Bearer ' + tk } });
+    if (!r.ok) return '';
+    const items = parseTermSnapshot(await r.json());
+    termAgents.items = items;
+    termAgents.at = Date.now();
+    const hit = items.find((x) => x.paneId === paneId);
+    return (hit && hit.cwd) || '';
+  } catch { return ''; }
+}
+
 function loadTermAgents() {
   const tk = termToken();
   if (!tk || termAgents.loading) return;
@@ -73,7 +89,7 @@ async function createTerminalTab(cwd, startKind = '') {
     termAgents.at = 0;
     loadTermAgents();
     document.querySelectorAll('.termoverlay').forEach((n) => n.remove());
-    if (j.paneId) openTerminal(j.paneId);
+    if (j.paneId) openTerminal(j.paneId, cwd);
   } catch (e) { toast('\u521B\u5EFA\u5931\u8D25\uFF1A' + (e.message || e)); }
 }
 
@@ -114,7 +130,7 @@ function appendTermGroup(main) {
   if (!closed) {
     if (!items.length) box.append(el('div', { class: 'empty', text: '\u6CA1\u6709\u7EC8\u7AEF' }));
     for (const it of items) {
-      box.append(el('div', { class: 'row', onclick: () => openTerminal(it.paneId) },
+      box.append(el('div', { class: 'row', onclick: () => openTerminal(it.paneId, it.cwd) },
         el('span', { class: 'dot' + (it.status === 'working' ? ' run' : '') }),
         el('div', { class: 'body' },
           el('div', { class: 't' },
@@ -206,7 +222,7 @@ function renderTerminalTab(main) {
     for (const it of list) {
       const stTxt = it.status === 'working' ? '运行中' : it.status === 'blocked' ? '等你确认' : '空闲';
       const dotCls = 'dot' + (it.status === 'working' ? ' run' : it.status === 'blocked' ? ' pending' : '');
-      main.append(el('div', { class:'row', onclick: () => openTerminal(it.paneId) },
+      main.append(el('div', { class:'row', onclick: () => openTerminal(it.paneId, it.cwd) },
         el('span', { class: dotCls }),
         el('div', { class:'body' },
           el('div', { class:'t' },
@@ -239,13 +255,19 @@ async function closeTerminal(it) {
     termAgents.at = 0;
     loadTermAgents();
   } catch (e) { toast('\u5173\u95ED\u5931\u8D25\uFF1A' + (e.message || e)); }
-}function openTerminal(paneId) {
+}
+function openTerminal(paneId, cwdHint) {
+  const known = (termAgents.items || []).find((x) => x.paneId === paneId);
   const mask = el('div', { class: 'termoverlay' });
+  // 记下当前 pane 的 cwd：顶栏 📁 和 iframe 左滑都优先用它，取不到才回退会话目录
+  mask.dataset.paneCwd = cwdHint || (known && known.cwd) || '';
+  const activeCwd = () => mask.dataset.paneCwd || state.sessionCwd || '';
   const bar = el('div', { class: 'termbar' },
     el('button', { class: 'ico', text: '\u2039', onclick: () => mask.remove() }),
     el('b', { text: '\u7EC8\u7AEF' }),
     el('button', { class: 'ico', text: '\u2630', title: '\u4F1A\u8BDD\u5217\u8868', onclick: () => { mask.remove(); openDrawer(); } }),
-    el('button', { class: 'ico', text: '\uD83D\uDCC1', title: '\u6587\u4EF6', onclick: () => { mask.remove(); openFileDrawer(state.sessionCwd || ''); } }),
+    // 保留终端浮层：文件抽屉层级在它之上，关闭后仍停在终端；引用文件也能写回 .tta
+    el('button', { class: 'ico', text: '\uD83D\uDCC1', title: '\u6587\u4EF6', onclick: () => openFileDrawer(activeCwd()) }),
     el('span', { style: 'flex:1' }),
     el('button', { class: 'ico', text: '\u2715', onclick: () => mask.remove() }));
   const frame = el('iframe', { class: 'termframe', src: '/agents/?embed=1&pcomposer=1&pane=' + encodeURIComponent(paneId || '') + '&v=' + encodeURIComponent(APP_VERSION) });
@@ -267,6 +289,7 @@ async function closeTerminal(it) {
   const tcomp = el('div', { class: 'termcomposer' }, tta, tstop, tsend);
   mask.append(bar, frame, tcomp);
   document.body.append(mask);
+  if (paneId) resolvePaneCwd(paneId).then((cwd) => { if (cwd && mask.isConnected) mask.dataset.paneCwd = cwd; });
   // Keep the overlay full-screen (opaque) and lift only the composer to the
   // visual viewport edge: the keyboard's translucent accessory bar must never
   // reveal the PWA session list underneath.

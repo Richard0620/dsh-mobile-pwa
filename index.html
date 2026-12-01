@@ -559,7 +559,8 @@
   .offbar.on{transform:none}
 
   /* 右侧文件面板 */
-  .rpanel-mask{position:fixed;inset:0;z-index:1000;background:rgba(10,11,13,.36);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);display:flex;
+  /* 必须高于 .termoverlay（1200）：从终端打开文件面板时遮罩/面板不能被浮层盖住 */
+  .rpanel-mask{position:fixed;inset:0;z-index:1300;background:rgba(10,11,13,.36);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);display:flex;
     justify-content:flex-end;opacity:0;transition:opacity 220ms ease}
   .rpanel-mask.on{opacity:1}
   /* 和左侧会话抽屉保持同一套尺寸/阴影/行样式 */
@@ -595,7 +596,8 @@
   .rproot.on{color:var(--accent-fg);background:var(--accent);border-color:var(--accent)}
 
   /* 全屏文件查看器：跟随当前皮肤（纸面 / 碳黑），不再恒深色 */
-  .viewer{position:fixed;inset:0;z-index:1100;background:var(--bg);color:var(--fg);
+  /* 文件查看器要盖在文件面板（1300）之上，否则从抽屉里点开文件会被遮挡 */
+  .viewer{position:fixed;inset:0;z-index:1400;background:var(--bg);color:var(--fg);
     display:flex;flex-direction:column}
   .viewer .vtitle{color:var(--fg)}
   .viewer .vmeta{color:var(--dim)}
@@ -643,7 +645,7 @@
   .vbody .vline.hit{background:rgba(255,214,0,.22)}
 
   /* 左侧抽屉（独立于 .mask，避免被 .mask 的 flex-end/center 拉歪） */
-  .drawer-mask{position:fixed;inset:0;z-index:999;background:rgba(10,11,13,.36);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);
+  .drawer-mask{position:fixed;inset:0;z-index:1300;background:rgba(10,11,13,.36);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);
     display:flex;align-items:stretch;justify-content:flex-start;opacity:0;transition:opacity 220ms ease}
   .drawer-mask.on{opacity:1}
   .drawer{width:86%;max-width:360px;height:100%;max-height:100%;background:var(--bg);
@@ -3419,15 +3421,36 @@ async function openFileDrawer(path, opts = {}) {
   function applyRefs() {
     const paths = [...st.selected];
     if (!paths.length) { toast('先选几个文件'); return; }
+    const refs = paths.map(p => (/\s/.test(p) ? `"${p}"` : p)).join(' ');
+    const done = () => { closeRPanel(); toast(`已引用 ${paths.length} 个文件`); };
+    // 调用方可以完全接管引用动作（返回 false 表示交回下面的默认逻辑）
+    if (typeof opts.onRefs === 'function' && opts.onRefs(paths, refs) !== false) { done(); return; }
+    // 终端浮层优先：没打开 Chat 会话时也能把文件路径送进终端输入框
+    const ov = document.querySelector('.termoverlay');
+    if (ov) {
+      const tta = ov.querySelector('.tta');
+      if (tta) {
+        const base = (tta.innerText || '').replace(/\u00a0/g, ' ').trim();
+        tta.textContent = (base ? base + ' ' : '') + refs;
+        tta.dispatchEvent(new Event('input', { bubbles: true }));
+        try { tta.focus(); } catch {}
+        done();
+        return;
+      }
+      const frame = ov.querySelector('iframe');
+      if (frame && frame.contentWindow) {
+        frame.contentWindow.postMessage({ type: 'agents-compose', text: refs }, location.origin);
+        done();
+        return;
+      }
+    }
     const ta = ui && ui.ta;
     if (!ta) { toast('不在会话里，没法引用'); return; }
     const base = (ta.innerText || '').replace(/\u00a0/g, '');
-    const refs = paths.map(p => (/\s/.test(p) ? `"${p}"` : p)).join(' ');
     ta.textContent = (base.trim() ? base.replace(/\s*$/, '') + ' ' : '') + refs;
     try { saveDraft(state.sessionId, ta.textContent); } catch {}
     ta.focus();
-    closeRPanel();
-    toast(`已引用 ${paths.length} 个文件`);
+    done();
   }
 
   function paintFoot() {
@@ -3948,20 +3971,71 @@ const __m18 = (() => {
 
 function esc(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
+// 裸 URL 自动识别：只处理正文文本，所以入参必须已经过 esc()。
+// 末尾常见的标点（中英文句号/逗号/分号/叹号/问号/右括号）留在链接外；
+// 圆括号按配对判断，`https://en.wikipedia.org/wiki/Foo_(bar)` 不会被截断。
+const URL_TAIL_PUNCT = /[.,;:!?\u3002\uff0c\uff1b\uff09\uff3d]/;
+
+function trimUrlTail(raw) {
+  let url = raw, tail = '';
+  for (;;) {
+    const ent = /&(?:quot|lt|gt);$/.exec(url);
+    if (ent) { url = url.slice(0, -ent[0].length); tail = ent[0] + tail; continue; }
+    const c = url.slice(-1);
+    if (!c) break;
+    if (URL_TAIL_PUNCT.test(c)) { url = url.slice(0, -1); tail = c + tail; continue; }
+    if (c === ')') {
+      const open = (url.match(/\(/g) || []).length;
+      const close = (url.match(/\)/g) || []).length;
+      if (close > open) { url = url.slice(0, -1); tail = c + tail; continue; }
+      break;
+    }
+    if (c === ']') {
+      if (!url.includes('[')) { url = url.slice(0, -1); tail = c + tail; continue; }
+      break;
+    }
+    break;
+  }
+  return { url, tail };
+}
+
+function linkify(html) {
+  return String(html).replace(/https?:\/\/[^\s\u0000]+/gi, (raw) => {
+    const { url, tail } = trimUrlTail(raw);
+    // 只有协议、没有主机名的片段不当链接
+    if (!/^https?:\/\/[^\s/?#]+/i.test(url)) return raw;
+    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>` + tail;
+  });
+}
+
 function inlineMd(s){
-  return esc(s)
-    // 图片：http(s) 直接显示；dsh-local-image 走 /session/local-image 取字节（见 hydrateImages）
-    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
-      if (/^https?:/i.test(url)) return `<img src="${url}" alt="${alt}" loading="lazy">`;
-      const m = /^dsh-local-image:([^?)\s]+)/.exec(url);
-      if (m) return `<img class="mdimg" data-lid="${m[1]}" alt="${alt}">`;
-      return `<span class="imgph">🖼 ${alt || '图片'}</span>`;
-    })
-    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+  // 先把「不能被裸 URL 规则碰到」的整段语法抽成占位符，最后再还原：
+  // 行内代码、图片、Markdown 链接。这样 href、链接文字、代码里的 URL 都不会被二次包裹。
+  const toks = [];
+  const keep = (html) => { const k = '\u0000' + toks.length + '\u0001'; toks.push(html); return k; };
+  let out = esc(s);
+  out = out.replace(/`([^`\n]+)`/g, (_, code) => keep(`<code>${code}</code>`));
+  // 图片：http(s) 直接显示；dsh-local-image 走 /session/local-image 取字节（见 hydrateImages）
+  out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+    if (/^https?:/i.test(url)) return keep(`<img src="${url}" alt="${alt}" loading="lazy">`);
+    const m = /^dsh-local-image:([^?)\s]+)/.exec(url);
+    if (m) return keep(`<img class="mdimg" data-lid="${m[1]}" alt="${alt}">`);
+    return keep(`<span class="imgph">🖼 ${alt || '图片'}</span>`);
+  });
+  const emph = (t) => t
     .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
-    .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+    .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  out = out.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, text, url) =>
+    keep(`<a href="${url}" target="_blank" rel="noopener noreferrer">${emph(text)}</a>`));
+  // 剩下的才是普通正文：强调语法先处理，裸 URL 最后识别（不会碰到占位符）
+  out = emph(out);
+  out = linkify(out);
+  // 链接文字里可能嵌着行内代码的占位符，多还原几轮直到没有为止
+  for (let n = 0; n < 4 && out.indexOf('\u0000') !== -1; n++) {
+    out = out.replace(/\u0000(\d+)\u0001/g, (_, i) => toks[+i] || '');
+  }
+  return out;
 }
 // 极简代码高亮：单趟扫描字符串/注释/数字/关键字。
 // 只对**确定认识的语言**上色，其余一律纯文本 —— 旧版对任何代码块都硬套一套
@@ -4559,6 +4633,22 @@ function parseTermSnapshot(j) {
   });
 }
 
+// 打开终端浮层时按 paneId 重新对齐一次 cwd：列表快照可能过期，
+// 新建 tab 后也可能还没走到 loadTermAgents。取不到就保留调用方给的提示值。
+async function resolvePaneCwd(paneId) {
+  const tk = termToken();
+  if (!tk || !paneId) return '';
+  try {
+    const r = await fetch('/agents/snapshot', { headers: { Authorization: 'Bearer ' + tk } });
+    if (!r.ok) return '';
+    const items = parseTermSnapshot(await r.json());
+    termAgents.items = items;
+    termAgents.at = Date.now();
+    const hit = items.find((x) => x.paneId === paneId);
+    return (hit && hit.cwd) || '';
+  } catch { return ''; }
+}
+
 function loadTermAgents() {
   const tk = termToken();
   if (!tk || termAgents.loading) return;
@@ -4601,7 +4691,7 @@ async function createTerminalTab(cwd, startKind = '') {
     termAgents.at = 0;
     loadTermAgents();
     document.querySelectorAll('.termoverlay').forEach((n) => n.remove());
-    if (j.paneId) openTerminal(j.paneId);
+    if (j.paneId) openTerminal(j.paneId, cwd);
   } catch (e) { toast('\u521B\u5EFA\u5931\u8D25\uFF1A' + (e.message || e)); }
 }
 
@@ -4642,7 +4732,7 @@ function appendTermGroup(main) {
   if (!closed) {
     if (!items.length) box.append(el('div', { class: 'empty', text: '\u6CA1\u6709\u7EC8\u7AEF' }));
     for (const it of items) {
-      box.append(el('div', { class: 'row', onclick: () => openTerminal(it.paneId) },
+      box.append(el('div', { class: 'row', onclick: () => openTerminal(it.paneId, it.cwd) },
         el('span', { class: 'dot' + (it.status === 'working' ? ' run' : '') }),
         el('div', { class: 'body' },
           el('div', { class: 't' },
@@ -4734,7 +4824,7 @@ function renderTerminalTab(main) {
     for (const it of list) {
       const stTxt = it.status === 'working' ? '运行中' : it.status === 'blocked' ? '等你确认' : '空闲';
       const dotCls = 'dot' + (it.status === 'working' ? ' run' : it.status === 'blocked' ? ' pending' : '');
-      main.append(el('div', { class:'row', onclick: () => openTerminal(it.paneId) },
+      main.append(el('div', { class:'row', onclick: () => openTerminal(it.paneId, it.cwd) },
         el('span', { class: dotCls }),
         el('div', { class:'body' },
           el('div', { class:'t' },
@@ -4767,13 +4857,19 @@ async function closeTerminal(it) {
     termAgents.at = 0;
     loadTermAgents();
   } catch (e) { toast('\u5173\u95ED\u5931\u8D25\uFF1A' + (e.message || e)); }
-}function openTerminal(paneId) {
+}
+function openTerminal(paneId, cwdHint) {
+  const known = (termAgents.items || []).find((x) => x.paneId === paneId);
   const mask = el('div', { class: 'termoverlay' });
+  // 记下当前 pane 的 cwd：顶栏 📁 和 iframe 左滑都优先用它，取不到才回退会话目录
+  mask.dataset.paneCwd = cwdHint || (known && known.cwd) || '';
+  const activeCwd = () => mask.dataset.paneCwd || state.sessionCwd || '';
   const bar = el('div', { class: 'termbar' },
     el('button', { class: 'ico', text: '\u2039', onclick: () => mask.remove() }),
     el('b', { text: '\u7EC8\u7AEF' }),
     el('button', { class: 'ico', text: '\u2630', title: '\u4F1A\u8BDD\u5217\u8868', onclick: () => { mask.remove(); openDrawer(); } }),
-    el('button', { class: 'ico', text: '\uD83D\uDCC1', title: '\u6587\u4EF6', onclick: () => { mask.remove(); openFileDrawer(state.sessionCwd || ''); } }),
+    // 保留终端浮层：文件抽屉层级在它之上，关闭后仍停在终端；引用文件也能写回 .tta
+    el('button', { class: 'ico', text: '\uD83D\uDCC1', title: '\u6587\u4EF6', onclick: () => openFileDrawer(activeCwd()) }),
     el('span', { style: 'flex:1' }),
     el('button', { class: 'ico', text: '\u2715', onclick: () => mask.remove() }));
   const frame = el('iframe', { class: 'termframe', src: '/agents/?embed=1&pcomposer=1&pane=' + encodeURIComponent(paneId || '') + '&v=' + encodeURIComponent(APP_VERSION) });
@@ -4795,6 +4891,7 @@ async function closeTerminal(it) {
   const tcomp = el('div', { class: 'termcomposer' }, tta, tstop, tsend);
   mask.append(bar, frame, tcomp);
   document.body.append(mask);
+  if (paneId) resolvePaneCwd(paneId).then((cwd) => { if (cwd && mask.isConnected) mask.dataset.paneCwd = cwd; });
   // Keep the overlay full-screen (opaque) and lift only the composer to the
   // visual viewport edge: the keyboard's translucent accessory bar must never
   // reveal the PWA session list underneath.
@@ -12918,8 +13015,14 @@ if (!window._agentsTokenListener) {
   window.addEventListener('message', (ev) => {
     if (ev.origin !== location.origin) return;
     const d = ev.data || {};
-    if (d.type === 'pwa-open-drawer') { openDrawer(); return; }
-    if (d.type === 'pwa-open-files') { openFileDrawer(state.sessionCwd || ''); return; }
+    // 和终端顶栏 ☰ 一致：先收起终端浮层，抽屉就不会被它盖住
+    if (d.type === 'pwa-open-drawer') { document.querySelectorAll('.termoverlay').forEach((n) => n.remove()); openDrawer(); return; }
+    // 保留终端浮层，按当前 pane 的 cwd 打开文件目录；关闭后仍停在终端
+    if (d.type === 'pwa-open-files') {
+      const ov = document.querySelector('.termoverlay');
+      openFileDrawer((ov && ov.dataset.paneCwd) || state.sessionCwd || '');
+      return;
+    }
     if (d.type === 'pwa-new-terminal') {
       document.querySelectorAll('.termoverlay').forEach((n) => n.remove());
       newTerminal();

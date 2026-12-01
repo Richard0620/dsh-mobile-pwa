@@ -125,8 +125,14 @@ if (!window._agentsTokenListener) {
   window.addEventListener('message', (ev) => {
     if (ev.origin !== location.origin) return;
     const d = ev.data || {};
-    if (d.type === 'pwa-open-drawer') { openDrawer(); return; }
-    if (d.type === 'pwa-open-files') { openFileDrawer(state.sessionCwd || ''); return; }
+    // 和终端顶栏 ☰ 一致：先收起终端浮层，抽屉就不会被它盖住
+    if (d.type === 'pwa-open-drawer') { document.querySelectorAll('.termoverlay').forEach((n) => n.remove()); openDrawer(); return; }
+    // 保留终端浮层，按当前 pane 的 cwd 打开文件目录；关闭后仍停在终端
+    if (d.type === 'pwa-open-files') {
+      const ov = document.querySelector('.termoverlay');
+      openFileDrawer((ov && ov.dataset.paneCwd) || state.sessionCwd || '');
+      return;
+    }
     if (d.type === 'pwa-new-terminal') {
       document.querySelectorAll('.termoverlay').forEach((n) => n.remove());
       newTerminal();

@@ -147,15 +147,36 @@ async function openFileDrawer(path, opts = {}) {
   function applyRefs() {
     const paths = [...st.selected];
     if (!paths.length) { toast('先选几个文件'); return; }
+    const refs = paths.map(p => (/\s/.test(p) ? `"${p}"` : p)).join(' ');
+    const done = () => { closeRPanel(); toast(`已引用 ${paths.length} 个文件`); };
+    // 调用方可以完全接管引用动作（返回 false 表示交回下面的默认逻辑）
+    if (typeof opts.onRefs === 'function' && opts.onRefs(paths, refs) !== false) { done(); return; }
+    // 终端浮层优先：没打开 Chat 会话时也能把文件路径送进终端输入框
+    const ov = document.querySelector('.termoverlay');
+    if (ov) {
+      const tta = ov.querySelector('.tta');
+      if (tta) {
+        const base = (tta.innerText || '').replace(/\u00a0/g, ' ').trim();
+        tta.textContent = (base ? base + ' ' : '') + refs;
+        tta.dispatchEvent(new Event('input', { bubbles: true }));
+        try { tta.focus(); } catch {}
+        done();
+        return;
+      }
+      const frame = ov.querySelector('iframe');
+      if (frame && frame.contentWindow) {
+        frame.contentWindow.postMessage({ type: 'agents-compose', text: refs }, location.origin);
+        done();
+        return;
+      }
+    }
     const ta = ui && ui.ta;
     if (!ta) { toast('不在会话里，没法引用'); return; }
     const base = (ta.innerText || '').replace(/\u00a0/g, '');
-    const refs = paths.map(p => (/\s/.test(p) ? `"${p}"` : p)).join(' ');
     ta.textContent = (base.trim() ? base.replace(/\s*$/, '') + ' ' : '') + refs;
     try { saveDraft(state.sessionId, ta.textContent); } catch {}
     ta.focus();
-    closeRPanel();
-    toast(`已引用 ${paths.length} 个文件`);
+    done();
   }
 
   function paintFoot() {
