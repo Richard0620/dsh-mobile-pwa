@@ -6,6 +6,7 @@ import { saveDraft } from '../core/format.js';
 import { api } from '../core/api.js';
 import { syncBadge } from '../core/badge.js';
 import { acpRespondPermission } from './acp.js';
+import { refreshTerminalSession, sendTerminalKey } from './terminal-session.js';
 
 function queueText(it) {
   const c = (it && it.message && it.message.content) || (it && it.content) || [];
@@ -147,7 +148,55 @@ function dismissCard(c) {
 }
 
 
+/**
+ * 终端审批卡：只复用 Chat 的 .card / pre / .acts / .btn，不引 terminal.js。
+ * 「查看终端」通过 window 事件交给 main.js，避免 queue-cards ↔ terminal 的导入环。
+ * 按键字符串与 agents/ui.html:716-724 完全一致：y / n / 1 / 2 / 3 / enter / esc，
+ * bridge /keys 原样交给 `pane send-keys`，所以主按钮只发 'y'，不自动追加 Enter
+ *（ui.html 里 Enter 是独立按钮，终端 TUI 自己决定 y 后是否还要回车）。
+ */
+function renderTerminalApproval(c) {
+  const card = el('div', { class:'card' });
+  card.append(el('div', { class:'ct', text: c.title || '终端请求确认' }));
+  const tail = String(c.tail || '终端正在等待你的确认输入')
+    .replace(/\r/g, '').trim() || '终端正在等待你的确认输入';
+  const pre = el('pre', { text: tail });
+  c._tailEl = pre;
+  card.append(pre);
+  const keyBtn = (label, key, cls) => {
+    const b = el('button', { class:'btn' + (cls ? ' ' + cls : '') }, label);
+    b.addEventListener('click', async () => {
+      if (b.disabled) return;
+      b.disabled = true;   // 防连点：一次点击只发一个键
+      try {
+        const ok = await sendTerminalKey(key);
+        if (ok) {
+          toast('已发送：' + label);
+          refreshTerminalSession();
+        }
+      } finally {
+        b.disabled = false;
+      }
+    });
+    return b;
+  };
+  card.append(el('div', { class:'acts' },
+    keyBtn('1', '1'), keyBtn('2', '2'), keyBtn('3', '3')));
+  card.append(el('div', { class:'acts' },
+    keyBtn('允许 (y)', 'y', 'primary'), keyBtn('拒绝 (n)', 'n', 'no')));
+  card.append(el('div', { class:'acts' },
+    keyBtn('Enter', 'enter'), keyBtn('Esc', 'esc')));
+  card.append(el('div', { class:'acts' },
+    el('button', { class:'btn', onclick: () => {
+      window.dispatchEvent(new CustomEvent('pwa-open-raw-terminal', {
+        detail: { paneId: c.paneId, cwd: state.sessionCwd },
+      }));
+    }}, '查看终端')));
+  return card;
+}
+
 function renderCard(c) {
+  if (c && c.kind === 'terminal-approval') return renderTerminalApproval(c);
   // 帧有两种形状：顶层字段（approval/requested）与全部包在 data 里（approval/asked），统一摊平
   const d = (c.data && c.data.data) ? { ...c.data, ...c.data.data } : (c.data || {});
   const card = el('div', { class:'card' });
@@ -270,7 +319,10 @@ function pushCard(kind, frame) {
 function pruneCards() {
   const now = Date.now();
   const before = state.cards.length;
-  state.cards = state.cards.filter(c => !c.at || now - c.at < 5 * 60 * 1000);
+  // 终端审批卡的生命周期跟着 pane 状态走（离开 blocked 时移除），不能按 5 分钟过期：
+  // 否则终端一直卡着等确认，卡片和角标会自己消失
+  state.cards = state.cards.filter(c => c.kind === 'terminal-approval'
+    || !c.at || now - c.at < 5 * 60 * 1000);
   // 过期的卡不再算「待处理」，角标跟着掉
   if (state.cards.length !== before) syncBadge();
 }

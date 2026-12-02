@@ -14,7 +14,8 @@ function unreadCount() {
   // 列表有 30 秒缓存：刚到达的卡先用本地状态兜底，按会话去重（与宿主同口径）
   for (const c of state.cards) {
     const d = (c.data && c.data.data) || c.data || {};
-    const sid = d.sessionId || state.sessionId;
+    // terminal-approval 卡没有 data，sessionId 挂在卡顶层；否则会错算到当前会话
+    const sid = c.sessionId || d.sessionId || state.sessionId;
     pending.add(sid || ('card:' + c.id));
   }
   // 别的会话的审批/提问（设备流推来、还没进列表）也算一个待处理会话
@@ -81,7 +82,7 @@ function attentionStats() {
   // 列表有 30 秒缓存：刚到达的卡、别的会话推来的卡先按本地状态兜底
   for (const c of state.cards) {
     const d = (c.data && c.data.data) || c.data || {};
-    pending.add(d.sessionId || state.sessionId || ('card:' + c.id));
+    pending.add(c.sessionId || d.sessionId || state.sessionId || ('card:' + c.id));
   }
   for (const [, sid] of (state.foreign || new Map())) pending.add(sid || 'foreign');
   let running = 0, done = 0, failed = 0;

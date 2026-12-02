@@ -12,7 +12,7 @@ import { openDrawer, paintOpenDrawer } from './components/drawer.js';
 import { openFileDrawer } from './components/file-drawer.js';
 import { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } from './features/push.js';
 import { downloadHostFile, openHostPath } from './features/media.js';
-import { loadTermAgents, newTerminal, termAgents, termToken } from './features/terminal.js';
+import { loadTermAgents, newTerminal, openTerminal, termAgents, termToken } from './features/terminal.js';
 import { cancelVoiceInput, primeSpeech, stopSpeak } from './features/voice.js';
 import { paintProg } from './features/steps.js';
 import { loadStopSummary } from './features/stop-summary.js';
@@ -119,6 +119,18 @@ window.addEventListener('unhandledrejection', e => {
 
 // 局域网 http 访问时浏览器不算「安全上下文」，crypto.randomUUID 不存在；但配对和发消息
 // 都要用它，所以给一份等价兜底（https 下行为不变）。剪贴板兜底用下面文件里那份 copyText。
+
+// 终端审批卡 → 原始终端浮层：queue-cards 只 dispatch 事件，这里才 import terminal.js，
+// 这样 queue-cards 不用反向依赖 terminal.js，构建期也不会出现导入环。
+if (!window._pwaRawTerminalListener) {
+  window._pwaRawTerminalListener = true;
+  window.addEventListener('pwa-open-raw-terminal', (ev) => {
+    const d = (ev && ev.detail) || {};
+    const paneId = d.paneId || (state.termPane && state.termPane.paneId) || '';
+    if (!paneId) return;
+    openTerminal(paneId, d.cwd || state.sessionCwd || '', { rawOnly: true });
+  });
+}
 
 if (!window._agentsTokenListener) {
   window._agentsTokenListener = true;
