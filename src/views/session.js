@@ -18,7 +18,7 @@ import { renderSubagentBar, subagentBarItem } from '../features/subagents.js';
 import { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } from '../features/queue-cards.js';
 import { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } from '../features/session-actions.js';
 import { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } from '../features/acp.js';
-import { cleanupTerminalSession, isTerminalSession, refreshTerminalSession, sendTerminalMessage, stopTerminalSession } from '../features/terminal-session.js';
+import { cleanupTerminalSession, isTerminalSession, refreshTerminalSession, sendTerminalMessage, setTerminalPermission, stopTerminalSession } from '../features/terminal-session.js';
 import { openTerminal } from '../features/terminal.js';
 import { loadMessages, refreshAll } from '../features/sync.js';
 
@@ -897,21 +897,35 @@ function renderSession(wrap) {
   };
   const permBtn = el('button', { type:'button', class:'chip2 permchip', title:'调整会话权限', onclick: () => openPermissionPicker() });
   function paintPerm() {
-    if (isTerminalSession()) { permBtn.style.display = 'none'; return; }
-    if (isAcpSession(state.sessionId)) {
-      const hasModes = Array.isArray(state.acpModeOptions) && state.acpModeOptions.length > 0;
-      permBtn.style.display = hasModes ? '' : 'none';
-      if (!hasModes) return;
+    const term = isTerminalSession();
+    if (term) {
+      // 只有 DSH 终端有 `--permission-mode`；普通 shell / Gemini / Claude 终端不显示权限 chip
+      const isDsh = !!(state.termPane && state.termPane.kind === 'dsh');
+      if (isDsh && permBtn.parentElement !== chips) chips.append(permBtn);
+      permBtn.style.display = isDsh ? '' : 'none';
+      if (!isDsh) return;
+    } else {
+      if (permBtn.parentElement !== chips) chips.append(permBtn);
+      if (isAcpSession(state.sessionId)) {
+        const hasModes = Array.isArray(state.acpModeOptions) && state.acpModeOptions.length > 0;
+        permBtn.style.display = hasModes ? '' : 'none';
+        if (!hasModes) return;
+      } else {
+        permBtn.style.display = '';
+      }
     }
-    const m = permMeta(state.permCurrent);
-    const danger = state.permCurrent === 'danger-full-access' || state.permCurrent === 'auto';
+    const current = term
+      ? (state.permCurrent || (state.termPane && state.termPane.permissionMode) || 'workspace-write')
+      : state.permCurrent;
+    const m = permMeta(current);
+    const danger = current === 'danger-full-access' || current === 'auto';
     const icon = danger ? NAV_ICONS.unlock : NAV_ICONS.shield;
     permBtn.innerHTML = `<span class="ci">${icon}</span><b>${m.short}</b>`;
     permBtn.title = '会话权限：' + m.label;
     permBtn.classList.toggle('danger', danger);
   }
   const chips = termMode
-    ? el('div', { class:'chips' })
+    ? el('div', { class:'chips' }, state.termPane && state.termPane.kind === 'dsh' ? permBtn : null)
     : el('div', { class:'chips' }, modelRow, effortRow, permBtn);
   paintPerm();
   async function choosePermission(name, label) {
@@ -929,6 +943,16 @@ function renderSession(wrap) {
     await applyPermission(name, label);
   }
   async function applyPermission(name, label) {
+    // 终端会话不走宿主 /commands 或 /session/send：权限是 bridge 启动 dsh 时的参数
+    if (isTerminalSession()) {
+      try {
+        const synced = await setTerminalPermission(name);
+        if (synced) toast('已切换到：' + label);
+      } catch (e) {
+        toast('切换权限失败：' + (e.message || e));
+      }
+      return;
+    }
     try {
       // 先确认宿主确实注册了 /permission：不认识时 /session/send 会把整行当普通消息发给模型
       const cmds = await api('/api/mobile/v1/commands?sessionId=' + encodeURIComponent(state.sessionId));
@@ -949,7 +973,9 @@ function renderSession(wrap) {
     }
   }
   function openPermissionPicker() {
-    const cur = state.permCurrent || '';
+    const cur = isTerminalSession()
+      ? (state.permCurrent || (state.termPane && state.termPane.permissionMode) || 'workspace-write')
+      : (state.permCurrent || '');
     if (isAcpSession(state.sessionId)) {
       const modes = state.acpModeOptions || [];
       if (!modes.length) { toast('当前会话不支持切换权限模式'); return; }
@@ -982,7 +1008,7 @@ function renderSession(wrap) {
       icon: o.icon,
       run: () => choosePermission(o.value, o.label),
     }));
-    if (cur && cur !== 'workspace-write' && cur !== 'danger-full-access') {
+    if (!isTerminalSession() && cur && cur !== 'workspace-write' && cur !== 'danger-full-access') {
       items.unshift({ label:'当前：' + permMeta(cur).label, icon:'🛡', run: () => {} });
     }
     openSheet(items, '会话权限 · ' + (permMeta(cur).label || '未知'));

@@ -1,4 +1,4 @@
-import { paint, render } from '../core/bus.js';
+import { paint, paintSession, render } from '../core/bus.js';
 import { state, ui } from '../core/state.js';
 import { toast } from '../core/toast.js';
 import { syncBadge } from '../core/badge.js';
@@ -22,6 +22,10 @@ const TERM = {
   initialized: false,   // 首次拿到状态时只建卡，不补发完成/审批通知
   blockedFetchAt: 0,    // 拉 blockedTail 的节流时间
   hiddenPollAt: 0,      // 后台轮询节流
+  screenAt: 0,          // 屏幕审批检测节流（非 DSH）
+  screenBusy: false,    // 上一次 /agents/pane 还没回来时不要叠请求
+  screenBlocked: false, // blocked 是否来自屏幕识别（快照可能仍报 idle/done）
+  snapStatus: '',       // 最近一次快照状态：屏幕解除审批时要参考它
 };
 
 // 后台仍然低频拉快照：否则非 DSH 的审批/完成跃迁永远检测不到，也就没有系统通知
@@ -71,9 +75,21 @@ function setBusy(on) {
   state.busy = next;
 }
 
+// 不同 CLI / herdr 版本对「等确认」的叫法不一样；不统一映射就会漏掉审批卡。
+const BLOCKED_STATUSES = new Set([
+  'blocked', 'waiting', 'waiting_input', 'needs_approval', 'approval', 'attention', 'confirm', 'paused',
+]);
+const TERM_PERMISSION_MODES = new Set(['workspace-write', 'danger-full-access']);
+
+function validTermPermission(v) {
+  const s = String(v == null ? '' : v).trim().toLowerCase();
+  return TERM_PERMISSION_MODES.has(s) ? s : '';
+}
+
 function normStatus(v) {
-  const s = String(v || '').toLowerCase();
-  if (s === 'working' || s === 'blocked') return s;
+  const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (s === 'working') return 'working';
+  if (BLOCKED_STATUSES.has(s)) return 'blocked';
   return 'idle';
 }
 
@@ -87,15 +103,131 @@ function termTitle() {
   return state.sessionTitle || (state.termPane && (state.termPane.title || state.termPane.kind)) || '终端';
 }
 
-// 终端文本可能带 ANSI 颜色/光标控制；审批卡只保留末尾 10 行非空内容
-function termTail(text) {
+// 终端文本可能带 ANSI 颜色/光标控制；审批卡只保留末尾 N 行非空内容
+function termTail(text, lines = 10) {
   return String(text || '')
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\r/g, '')
     .split('\n')
     .filter((line) => line.trim())
-    .slice(-10)
+    .slice(-Math.max(1, lines))
     .join('\n');
+}
+
+// 典型 CLI 审批/确认提示。herdr 有时把等待确认的 Gemini/Claude 仍报成 done/idle，
+// 所以除了状态字段，还要直接看屏幕最后几行，做一层兜底识别。
+const SCREEN_APPROVAL_RES = [
+  /\(\s*y\s*\/\s*n\s*\)/i,
+  /\[\s*y\s*\/\s*n\s*\]/i,
+  /\ballow\s+(?:once|always|for\s+this\s+session|execution|running|this|the)\b/i,
+  /\bdo\s+you\s+want\s+to\s+(?:run|execute|proceed|continue|allow)\b/i,
+  /\bapprove\b/i,
+  /\bpress\s+(?:enter|return)\s+to\s+(?:confirm|continue)\b/i,
+  /\bwaiting\s+(?:for\s+)?(?:your\s+)?(?:approval|confirmation|input)\b/i,
+  /是否允许|允许一次|总是允许|确认执行|等待确认|需要确认|请确认/,
+];
+const SCREEN_COMMAND_RE = /\b(?:run|execute)\s+(?:the\s+)?(?:command|shell)\b/i;
+const SCREEN_OPTION_RE = /(?:^|\n)\s*[1-9][.)]\s+\S/;
+
+// 纯函数，方便单测：只吃文本，不碰状态。
+function detectScreenApproval(rawText) {
+  const tail = termTail(rawText, 14);
+  if (!tail) return false;
+  if (SCREEN_APPROVAL_RES.some((re) => re.test(tail))) return true;
+  // 「Run command」后面跟编号选项，也是典型的确认菜单
+  return SCREEN_COMMAND_RE.test(tail) && SCREEN_OPTION_RE.test(tail);
+}
+
+const TERM_TITLE_MAX = 36;
+
+// 去掉 Markdown / ANSI 残留、折叠空白，截到 36 个字（按码点，避免截断 emoji）
+function cleanTermLine(text) {
+  let s = String(text || '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s{0,3}>\s?/gm, '')
+    .replace(/[*_~]{1,3}/g, '')
+    .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(s);
+  if (chars.length > TERM_TITLE_MAX) s = chars.slice(0, TERM_TITLE_MAX).join('') + '…';
+  return s;
+}
+
+function firstLine(text) {
+  return String(text || '').split(/\r?\n/).map((x) => x.trim()).find(Boolean) || '';
+}
+
+function messageText(m) {
+  if (!m) return '';
+  let text = String(m.text || '');
+  if (!text && Array.isArray(m.blocks)) {
+    text = m.blocks.filter((b) => b && b.type === 'text').map((b) => b.text || '').join(' ');
+  }
+  return text;
+}
+
+// 与列表页 extractSummary 保持同一优先级：最后一条用户消息 → 最后一条助手回复首行
+function conversationSummary(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m && m.role === 'user') {
+      const t = cleanTermLine(messageText(m));
+      if (t) return t;
+    }
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m && m.role !== 'user' && m.role !== 'tool') {
+      const t = cleanTermLine(firstLine(messageText(m)));
+      if (t) return t;
+    }
+  }
+  return '';
+}
+
+// 当前标题还是原生名（gemini-5 / Vibe / 终端 / pane id …）时才自动改成对话概览
+function isNativeTermTitle(title) {
+  const t = String(title || '').trim();
+  if (!t || t === '终端' || /^terminal$/i.test(t)) return true;
+  const p = state.termPane;
+  if (!p) return false;
+  if (p.nativeTitle && t === p.nativeTitle) return true;
+  if (p.paneId && t === p.paneId) return true;
+  if (TERM.target && t === TERM.target) return true;
+  const base = String(p.cwd || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop();
+  if (base && t === base) return true;
+  return /^(?:gemini|agy|claude|dsh|codex|terminal|终端)(?:[-_ ]?\d+)?$/i.test(t);
+}
+
+function paintSessionTitle() {
+  try {
+    const node = document.querySelector('.httltext');
+    if (node) node.textContent = state.sessionTitle;
+  } catch {}
+}
+
+function maybeAutoTitle(text) {
+  if (!isNativeTermTitle(state.sessionTitle)) return;
+  const title = cleanTermLine(text);
+  if (!title) return;
+  state.sessionTitle = title;
+  paintSessionTitle();
+}
+
+function maybeAutoTitleFromMessages(messages) {
+  if (!isNativeTermTitle(state.sessionTitle)) return;
+  const title = conversationSummary(messages);
+  if (!title) return;
+  state.sessionTitle = title;
+  paintSessionTitle();
 }
 
 function removeTermApprovalCard(pane) {
@@ -109,7 +241,7 @@ function removeTermApprovalCard(pane) {
 
 // 同一 pane 只保留一张卡：轮询反复命中 blocked 时只更新预览，不叠卡
 function upsertTermApprovalCard(pane) {
-  if (!state.termPane || state.termPane.paneId !== pane) return;
+  if (!state.termPane || state.termPane.paneId !== pane) return false;
   const id = termApprovalId(pane);
   const nextTail = state.termPane.blockedTail || '终端正在等待你的确认输入';
   let c = state.cards.find((x) => x.id === id);
@@ -131,11 +263,19 @@ function upsertTermApprovalCard(pane) {
     c.at = Date.now();
     changed = true;
   }
-  if (!changed) return;
+  if (!changed) return false;
   // 节点已经挂上时只换 <pre>，避免每次轮询重建按钮、把正在点的按钮换掉
   if (c._tailEl && c._tailEl.isConnected) c._tailEl.textContent = c.tail;
   else paint();
   syncBadge();
+  return true;
+}
+
+// 新审批卡出现时，用户原本在底部就把他带回底部，否则卡片在屏幕外根本看不到。
+// ui.atBottom 由 paintSession 维护，必须在重绘前读取。
+function revealTermApproval() {
+  if (!ui || ui.atBottom === false) return;
+  try { paintSession({ scroll: 'bottom' }); } catch {}
 }
 
 async function fetchBlockedTail(pane, gen) {
@@ -219,8 +359,9 @@ function setTermStatus(next, opts = {}) {
     TERM.initialized = true;
     TERM.prevStatus = s;
     if (s === 'blocked') {
-      upsertTermApprovalCard(pane);
+      const added = upsertTermApprovalCard(pane);
       void fetchBlockedTail(pane, TERM.gen);
+      if (added) revealTermApproval();
     }
     return;
   }
@@ -228,14 +369,16 @@ function setTermStatus(next, opts = {}) {
   TERM.prevStatus = s;
   if (s === from) {
     if (s === 'blocked') {
-      upsertTermApprovalCard(pane);
+      const changed = upsertTermApprovalCard(pane);
       void fetchBlockedTail(pane, TERM.gen);
+      if (changed) revealTermApproval();
     }
     return;
   }
   if (s === 'blocked') {
-    upsertTermApprovalCard(pane);
+    const changed = upsertTermApprovalCard(pane);
     void fetchBlockedTail(pane, TERM.gen);
+    if (changed) revealTermApproval();
     announceBlocked();
     return;
   }
@@ -315,11 +458,22 @@ function applyDshState(j, pane) {
     ? j.messages.map((m, i) => dshMessage(m, pane, i))
     : [];
   if (j && j.cwd) setCwd(j.cwd);
+  if (state.termPane) {
+    state.termPane.kind = 'dsh';
+    // 旧版 bridge 不返回 permissionMode：保留本机当前值，默认工作区写入
+    const mode = validTermPermission(j && j.permissionMode)
+      || validTermPermission(state.termPane.permissionMode)
+      || 'workspace-write';
+    state.termPane.permissionMode = mode;
+    state.permCurrent = mode;
+    try { ui.paintPerm?.(); } catch {}
+  }
   const recentSend = Date.now() - (TERM.lastSendAt || 0) <= 3000;
   const next = (j && j.busy) ? 'working'
     : (recentSend && state.termPane && state.termPane.status === 'working' ? 'working' : 'idle');
   setBusy(next === 'working');
   syncDshMessages();   // 先落消息再判 idle，完成通知才能取到本轮最后一条回复
+  maybeAutoTitleFromMessages(TERM.dshBase);
   if (state.termPane) {
     state.termPane.dshSessionId = (j && j.sessionId) || '';
     setTermStatus(next);
@@ -417,14 +571,18 @@ function applySnapshot(j, pane) {
   if (!info || !state.termPane) return null;
   if (info.cwd) setCwd(info.cwd);
   if (info.name) TERM.target = info.name;
+  TERM.snapStatus = info.status;
   if (state.termPane.kind === 'dsh') {
     // DSH 的 busy 和 blocked 可能同时成立：审批优先，否则永远建不出审批卡
     setTermStatus(info.status === 'blocked' ? 'blocked' : (state.busy ? 'working' : info.status));
   } else {
+    // 屏幕识别到的审批比快照更可信：快照仍报 idle/done 时不能把审批卡清掉
+    if (info.status === 'working' || info.status === 'blocked') TERM.screenBlocked = false;
     // 刚发完消息的 3 秒内快照可能还是 idle（agent 还没起来），不能当成「已完成」
     const recentSend = Date.now() - (TERM.lastSendAt || 0) <= 3000;
-    const next = (info.status === 'idle' && recentSend && state.termPane.status === 'working')
+    let next = (info.status === 'idle' && recentSend && state.termPane.status === 'working')
       ? 'working' : info.status;
+    if (TERM.screenBlocked && next !== 'working') next = 'blocked';
     setTermStatus(next);
     if (next === 'working') setBusy(true);
     else if (!recentSend) setBusy(false);
@@ -497,6 +655,8 @@ function applyChat(j, pane) {
     }
   }
   if (msgs.length || Array.isArray(j.messages)) state.messages = mergeLocalSent(msgs);
+  // 顶栏还显示原生名时，用最新对话内容更新标题（列表页的概览标题也会传进来）
+  maybeAutoTitleFromMessages(state.messages);
 }
 
 async function resolveTarget(pane) {
@@ -510,6 +670,36 @@ async function resolveTarget(pane) {
     }
   } catch {}
   return '';
+}
+
+// 非 DSH：herdr 可能把「等确认」报成 done/idle，直接看屏幕兜底。
+// 只在状态不是 working 时调用（由 startChatPoll 控制），2.5s 节流。
+async function checkScreenApproval(pane, gen) {
+  if (TERM.screenBusy) return;
+  if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+  TERM.screenBusy = true;
+  try {
+    const r = await fetch('/agents/pane?pane=' + encodeURIComponent(pane)
+      + '&id=' + encodeURIComponent(pane) + '&lines=40', {
+      headers: headersFor(false),
+      cache: 'no-store',
+    });
+    if (!r.ok) return;
+    const text = await r.text();
+    if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+    if (detectScreenApproval(text)) {
+      TERM.screenBlocked = true;
+      const tail = termTail(text);
+      if (tail) state.termPane.blockedTail = tail;
+      setTermStatus('blocked');
+      return;
+    }
+    if (TERM.screenBlocked) TERM.screenBlocked = false;
+    // 屏幕不再像审批提示，且快照也不在 blocked：自动撤卡
+    if (TERM.snapStatus && TERM.snapStatus !== 'blocked' && state.termPane.status === 'blocked') {
+      setTermStatus('idle');
+    }
+  } catch {} finally { TERM.screenBusy = false; }
 }
 
 function startChatPoll(pane, gen) {
@@ -528,6 +718,11 @@ function startChatPoll(pane, gen) {
     if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
     if (snapR.status === 'fulfilled') applySnapshot(snapR.value, pane);
     if (!hidden && chatR.status === 'fulfilled') applyChat(chatR.value, pane);
+    // 屏幕审批检测：后台也做（否则锁屏时收不到「等你确认」通知）
+    if (state.termPane.status !== 'working' && Date.now() - (TERM.screenAt || 0) >= 2500) {
+      TERM.screenAt = Date.now();
+      await checkScreenApproval(pane, gen);
+    }
     if (!hidden) {
       state.stream = 'open';
       refreshChrome();
@@ -561,25 +756,29 @@ function openTerminalSession(paneId, meta = {}) {
   state.subagentPoll = null;
 
   const kind = String(meta.kind || meta.agent || '').toLowerCase();
+  const nativeTitle = String(meta.nativeTitle || meta.label || meta.agent || '').trim();
+  const permissionMode = validTermPermission(meta.permissionMode) || 'workspace-write';
   state.view = 'session';
   state.sessionId = 'term:' + paneId;
-  state.sessionTitle = meta.title || meta.kind || '终端';
+  state.sessionTitle = meta.title || nativeTitle || kind || '终端';
   state.sessionCwd = meta.cwd || '';
   state.termPane = {
     paneId,
     kind,
     title: meta.title || '',
+    nativeTitle,
     cwd: meta.cwd || '',
     status: normStatus(meta.status),
     blockedTail: '',
     dshSessionId: '',
+    permissionMode,
   };
   state.messages = [];
   state.cards = [];
   state.steps = [];
   state.busy = false;
   state.busySince = 0;
-  state.permCurrent = '';
+  state.permCurrent = permissionMode;
   state.model = '';
   state.msgLimit = 120;
   state.unseen = 0;
@@ -650,6 +849,10 @@ function cleanupTerminalSession(clearPane = false) {
   TERM.initialized = false;
   TERM.blockedFetchAt = 0;
   TERM.hiddenPollAt = 0;
+  TERM.screenAt = 0;
+  TERM.screenBusy = false;
+  TERM.screenBlocked = false;
+  TERM.snapStatus = '';
   if (clearPane) {
     state.termPane = null;
     state.busy = false;
@@ -685,7 +888,13 @@ async function sendTerminalMessage(text) {
     if (t.kind === 'dsh') {
       await fetchJson('/agents/dsh/send', {
         method: 'POST',
-        body: JSON.stringify({ pane, text: msg, cwd: state.sessionCwd || '' }),
+        body: JSON.stringify({
+          pane,
+          text: msg,
+          cwd: state.sessionCwd || '',
+          // 旧版 bridge 会忽略未知字段；新版据此在下一轮 dsh 进程上生效
+          permissionMode: t.permissionMode || 'workspace-write',
+        }),
       });
     } else {
       const target = await resolveTarget(pane);
@@ -698,6 +907,7 @@ async function sendTerminalMessage(text) {
     }
     if (gen !== TERM.gen) return true;
     opt.pending = false;
+    maybeAutoTitle(msg);
     TERM.lastSendAt = Date.now();
     setBusy(true);
     setTermStatus('working');
@@ -717,6 +927,33 @@ async function sendTerminalMessage(text) {
     paint();
     toast('发送失败：' + (e.message || e));
     return false;
+  }
+}
+
+// 终端会话权限：本地立即生效，并同步给 bridge（下一轮 dsh 进程启动时带 --permission-mode）。
+// 旧版 bridge 没有 /dsh/permission 时只保留本地值，下次 /dsh/send 会一起带过去。
+async function setTerminalPermission(mode) {
+  const next = validTermPermission(mode);
+  const t = state.termPane;
+  if (!t || t.kind !== 'dsh' || !next) return false;
+  const pane = t.paneId;
+  t.permissionMode = next;
+  state.permCurrent = next;
+  try { ui.paintPerm?.(); } catch {}
+  try {
+    await fetchJson('/agents/dsh/permission', {
+      method: 'POST',
+      body: JSON.stringify({ pane, permissionMode: next }),
+    });
+    return true;
+  } catch (e) {
+    if (e && e.status === 404) {
+      toast('已切换权限（旧版 bridge 不支持同步，下次发送生效）');
+      return false;
+    }
+    throw e;
+  } finally {
+    try { ui.paintPerm?.(); } catch {}
   }
 }
 
@@ -770,10 +1007,12 @@ function refreshTerminalSession() {
 
 export {
   cleanupTerminalSession,
+  detectScreenApproval,
   isTerminalSession,
   openTerminalSession,
   refreshTerminalSession,
   sendTerminalKey,
   sendTerminalMessage,
+  setTerminalPermission,
   stopTerminalSession,
 };

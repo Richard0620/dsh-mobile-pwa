@@ -10,7 +10,165 @@ import { openTerminalSession } from './terminal-session.js';
 
 const termAgents = { items: [], at: 0, loading: false, authErr: false };
 
+// 列表标题用「这个终端在聊什么」而不是原生 pane 名。缓存 30 秒，避免每次重绘都拉。
+const TERM_SUMMARY_TTL = 30000;
+const termSummaries = new Map(); // paneId -> { title, at }
+let termSummaryLoading = false;
+let termSummaryTimer = 0;
+
+const TERM_AGENT_LABELS = { agy: 'Gemini', gemini: 'Gemini', claude: 'Claude', dsh: 'DSH', codex: 'Codex' };
+const TERM_TITLE_MAX = 36;
+
 function termToken() { return localStorage.getItem('bridge_token') || ''; }
+
+function agentLabelOf(it) {
+  const raw = String((it && (it.kind || it.agent)) || '').trim();
+  const k = raw.toLowerCase();
+  if (TERM_AGENT_LABELS[k]) return TERM_AGENT_LABELS[k];
+  if (k.startsWith('gemini') || k.startsWith('agy')) return 'Gemini';
+  if (k.startsWith('claude')) return 'Claude';
+  if (k.startsWith('dsh')) return 'DSH';
+  if (k.startsWith('codex')) return 'Codex';
+  return raw || '终端';
+}
+
+function dirNameOf(p) {
+  return String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || '';
+}
+
+function cleanSummary(text) {
+  let s = String(text || '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s{0,3}>\s?/gm, '')
+    .replace(/[*_~]{1,3}/g, '')
+    .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(s);
+  if (chars.length > TERM_TITLE_MAX) s = chars.slice(0, TERM_TITLE_MAX).join('') + '…';
+  return s;
+}
+
+function firstLineOf(text) {
+  return String(text || '').split(/\r?\n/).map((x) => x.trim()).find(Boolean) || '';
+}
+
+function messageTextOf(m) {
+  if (!m) return '';
+  let text = String(m.text || '');
+  if (!text && Array.isArray(m.blocks)) {
+    text = m.blocks.filter((b) => b && b.type === 'text').map((b) => b.text || '').join(' ');
+  }
+  return text;
+}
+
+// 概览优先级：最后一条用户消息 → 最后一条助手回复首行。清掉换行/Markdown 后截 36 字。
+function extractSummary(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m && m.role === 'user') {
+      const t = cleanSummary(messageTextOf(m));
+      if (t) return t;
+    }
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m && m.role !== 'user' && m.role !== 'tool') {
+      const t = cleanSummary(firstLineOf(messageTextOf(m)));
+      if (t) return t;
+    }
+  }
+  return '';
+}
+
+function summaryTitleOf(it) {
+  const s = it && it.paneId && termSummaries.get(it.paneId);
+  return (s && s.title) || '';
+}
+
+function fallbackTitleOf(it) {
+  const agent = agentLabelOf(it);
+  const dir = dirNameOf(it && it.cwd);
+  return dir ? agent + ' · ' + dir : agent;
+}
+
+function termListTitle(it) {
+  return summaryTitleOf(it) || fallbackTitleOf(it);
+}
+
+function termListSubtitle(it, statusText) {
+  return [agentLabelOf(it), dirNameOf(it && it.cwd), statusText].filter(Boolean).join(' · ');
+}
+
+function statusTextOf(it) {
+  return it && it.status === 'working' ? '运行中' : it && it.status === 'blocked' ? '等你确认' : '空闲';
+}
+
+function scheduleTermSummaryPaint() {
+  if (termSummaryTimer) return;
+  termSummaryTimer = setTimeout(() => {
+    termSummaryTimer = 0;
+    if (state.view !== 'list') return;
+    render();
+  }, 300);
+}
+
+async function fetchTermSummary(paneId) {
+  const tk = termToken();
+  if (!tk || !paneId) return '';
+  const headers = { Authorization: 'Bearer ' + tk };
+  // 先试聊天记录（Claude / Gemini / 普通 agent 的 transcript）
+  try {
+    const r = await fetch('/agents/chat?pane=' + encodeURIComponent(paneId) + '&limit=10', { headers, cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json();
+      const s = extractSummary(j && j.messages);
+      if (s) return s;
+    }
+  } catch {}
+  // 没有 transcript 的 DSH pane：bridge 自己的 headless 会话存了 messages
+  try {
+    const r = await fetch('/agents/dsh/state?pane=' + encodeURIComponent(paneId), { headers, cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json();
+      if (j && j.exists) return extractSummary(j.messages);
+    }
+  } catch {}
+  return '';
+}
+
+async function loadTermSummaries(items) {
+  if (termSummaryLoading) return;
+  const now = Date.now();
+  const todo = (items || []).filter((it) => {
+    if (!it || !it.paneId) return false;
+    const hit = termSummaries.get(it.paneId);
+    return !hit || now - (hit.at || 0) >= TERM_SUMMARY_TTL;
+  });
+  if (!todo.length) return;
+  termSummaryLoading = true;
+  try {
+    // 顺序拉取：终端数量不多，避免一次并发十几个请求
+    for (const it of todo) {
+      const title = await fetchTermSummary(it.paneId);
+      const prev = termSummaries.get(it.paneId);
+      termSummaries.set(it.paneId, { title, at: Date.now() });
+      if (!prev || prev.title !== title) scheduleTermSummaryPaint();
+    }
+  } finally { termSummaryLoading = false; }
+}
+
+function pruneTermSummaries(items) {
+  const live = new Set((items || []).map((x) => x && x.paneId).filter(Boolean));
+  for (const k of [...termSummaries.keys()]) if (!live.has(k)) termSummaries.delete(k);
+}
 
 function parseTermSnapshot(j) {
   const snap = j && j.result && j.result.snapshot;
@@ -27,6 +185,7 @@ function parseTermSnapshot(j) {
       paneId: p.pane_id || '',
       cwd: p.cwd || '',
       status: (a && a.agent_status) || p.agent_status || 'unknown',
+      kind: a ? (a.agent || '') : '',
       agent: a ? (a.name || a.agent || '') : '',
     };
   });
@@ -58,11 +217,15 @@ function loadTermAgents() {
       return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status));
     })
     .then((j) => {
-      termAgents.items = parseTermSnapshot(j);
+      const items = parseTermSnapshot(j);
+      termAgents.items = items;
+      pruneTermSummaries(items);
       termAgents.authErr = false;
       termAgents.loading = false;
       termAgents.at = Date.now();
       if (state.view === 'list') render();
+      // 概览异步补：不阻塞列表首屏，拿到一条就节流重绘一次
+      void loadTermSummaries(items);
     })
     .catch((e) => {
       if (e && e.status === 401) { termAgents.authErr = true; termAgents.items = []; }
@@ -138,13 +301,17 @@ function appendTermGroup(main) {
   if (!closed) {
     if (!items.length) box.append(el('div', { class: 'empty', text: '\u6CA1\u6709\u7EC8\u7AEF' }));
     for (const it of items) {
-      box.append(el('div', { class: 'row', onclick: () => openTerminalSession(it.paneId, it) },
-        el('span', { class: 'dot' + (it.status === 'working' ? ' run' : '') }),
+      const title = termListTitle(it);
+      const stTxt = statusTextOf(it);
+      const sub = termListSubtitle(it, stTxt);
+      box.append(el('div', { class: 'row', onclick: () => openTerminalSession(it.paneId, { ...it, title }) },
+        el('span', { class: 'dot' + (it.status === 'working' ? ' run' : it.status === 'blocked' ? ' pending' : '') }),
         el('div', { class: 'body' },
           el('div', { class: 't' },
-            el('span', { class: 'title', text: it.label }),
+            el('span', { class: 'title', text: title }),
             it.status === 'blocked' ? el('span', { class: 'unread', title: '\u7B49\u4F60' }) : null,
-            el('span', { class: 'time', text: it.status }))),
+            el('span', { class: 'time', text: stTxt })),
+          sub ? el('div', { class: 'p', text: sub }) : null),
         el('button', { class: 'rowmore', text: '\u00D7', title: '\u5173\u95ED\u7EC8\u7AEF', onclick: (ev) => { ev.stopPropagation(); askCloseTerminal(it); } })));
     }
   }
@@ -191,6 +358,7 @@ function renderTerminalSetupCard(main, isAuthErr) {
       termAgents.at = Date.now();
       toast('已连接远程终端');
       render();
+      void loadTermSummaries(termAgents.items);
     } catch (e) {
       showErr(e.message || String(e));
       goBtn.disabled = false;
@@ -199,8 +367,7 @@ function renderTerminalSetupCard(main, isAuthErr) {
   };
   goBtn.onclick = doConnect;
   inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doConnect(); } });
-  const openRaw = el('button', { class:'tsbtn', type:'button', text:'打开 /agents/', onclick: () => { location.href = '/agents/'; } });
-  card.append(el('div', { class:'tsacts' }, goBtn, openRaw));
+  card.append(el('div', { class:'tsacts' }, goBtn));
   main.append(card);
 }
 
@@ -218,25 +385,27 @@ function renderTerminalTab(main) {
     main.append(el('div', { class:'empty', text:'还没有终端会话' }));
     return;
   }
-  // 按 agent（claude / codex / dsh …）分组，一眼能看出这个终端在跑什么
+  // 按友好 Agent 类型（Gemini / Claude / DSH …）分组，主标题显示对话内容概览
   const groups = new Map();
   for (const it of items) {
-    const k = (it.agent || '未标注').trim();
+    const k = agentLabelOf(it);
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(it);
   }
   for (const [name, list] of groups) {
     main.append(el('div', { class:'fsect' }, el('b', { text:name }), el('span', { text:String(list.length) })));
     for (const it of list) {
-      const stTxt = it.status === 'working' ? '运行中' : it.status === 'blocked' ? '等你确认' : '空闲';
+      const title = termListTitle(it);
+      const stTxt = statusTextOf(it);
+      const sub = termListSubtitle(it, stTxt);
       const dotCls = 'dot' + (it.status === 'working' ? ' run' : it.status === 'blocked' ? ' pending' : '');
-      main.append(el('div', { class:'row', onclick: () => openTerminalSession(it.paneId, it) },
+      main.append(el('div', { class:'row', onclick: () => openTerminalSession(it.paneId, { ...it, title }) },
         el('span', { class: dotCls }),
         el('div', { class:'body' },
           el('div', { class:'t' },
-            el('span', { class:'title', text: it.label || 'tab' }),
+            el('span', { class:'title', text: title }),
             el('span', { class:'time', text: stTxt })),
-          it.cwd ? el('div', { class:'p', text: it.cwd }) : null),
+          sub ? el('div', { class:'p', text: sub }) : null),
         el('button', { class:'rowmore', text:'×', title:'关闭终端', onclick: (ev) => { ev.stopPropagation(); askCloseTerminal(it); } })));
     }
   }
