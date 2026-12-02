@@ -12,7 +12,7 @@ import { openDrawer, paintOpenDrawer } from './components/drawer.js';
 import { openFileDrawer } from './components/file-drawer.js';
 import { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } from './features/push.js';
 import { downloadHostFile, openHostPath } from './features/media.js';
-import { loadTermAgents, newTerminal, termAgents, termToken } from './features/terminal.js';
+import { loadTermAgents, newTerminal, openTerminal, termAgents, termToken } from './features/terminal.js';
 import { cancelVoiceInput, primeSpeech, stopSpeak } from './features/voice.js';
 import { paintProg } from './features/steps.js';
 import { loadStopSummary } from './features/stop-summary.js';
@@ -120,13 +120,31 @@ window.addEventListener('unhandledrejection', e => {
 // 局域网 http 访问时浏览器不算「安全上下文」，crypto.randomUUID 不存在；但配对和发消息
 // 都要用它，所以给一份等价兜底（https 下行为不变）。剪贴板兜底用下面文件里那份 copyText。
 
+// 终端审批卡 → 原始终端浮层：queue-cards 只 dispatch 事件，这里才 import terminal.js，
+// 这样 queue-cards 不用反向依赖 terminal.js，构建期也不会出现导入环。
+if (!window._pwaRawTerminalListener) {
+  window._pwaRawTerminalListener = true;
+  window.addEventListener('pwa-open-raw-terminal', (ev) => {
+    const d = (ev && ev.detail) || {};
+    const paneId = d.paneId || (state.termPane && state.termPane.paneId) || '';
+    if (!paneId) return;
+    openTerminal(paneId, d.cwd || state.sessionCwd || '', { rawOnly: true });
+  });
+}
+
 if (!window._agentsTokenListener) {
   window._agentsTokenListener = true;
   window.addEventListener('message', (ev) => {
     if (ev.origin !== location.origin) return;
     const d = ev.data || {};
-    if (d.type === 'pwa-open-drawer') { openDrawer(); return; }
-    if (d.type === 'pwa-open-files') { openFileDrawer(state.sessionCwd || ''); return; }
+    // 和终端顶栏 ☰ 一致：先收起终端浮层，抽屉就不会被它盖住
+    if (d.type === 'pwa-open-drawer') { document.querySelectorAll('.termoverlay').forEach((n) => n.remove()); openDrawer(); return; }
+    // 保留终端浮层，按当前 pane 的 cwd 打开文件目录；关闭后仍停在终端
+    if (d.type === 'pwa-open-files') {
+      const ov = document.querySelector('.termoverlay');
+      openFileDrawer((ov && ov.dataset.paneCwd) || state.sessionCwd || '');
+      return;
+    }
     if (d.type === 'pwa-new-terminal') {
       document.querySelectorAll('.termoverlay').forEach((n) => n.remove());
       newTerminal();
@@ -262,7 +280,7 @@ document.addEventListener('visibilitychange', () => {
       refreshAll().catch(() => {}).then(() => { consumePendingOpen(); });
       syncBadge();
       pushHeartbeat();
-      if (state.view === 'session') { loadMessages(); subscribeSession(); }
+      if (state.view === 'session' && !state.termPane) { loadMessages(); subscribeSession(); }
     })();
   }
 });

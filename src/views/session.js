@@ -18,6 +18,8 @@ import { renderSubagentBar, subagentBarItem } from '../features/subagents.js';
 import { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } from '../features/queue-cards.js';
 import { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } from '../features/session-actions.js';
 import { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } from '../features/acp.js';
+import { cleanupTerminalSession, isTerminalSession, refreshTerminalSession, sendTerminalMessage, setTerminalPermission, stopTerminalSession } from '../features/terminal-session.js';
+import { openTerminal } from '../features/terminal.js';
 import { loadMessages, refreshAll } from '../features/sync.js';
 
 function repaintSessionKeepingScroll() {
@@ -53,6 +55,7 @@ function paintSession({ scroll = 'auto' } = {}) {
   }
   ui.prevCount = feed.length;
   if (ui.stopBtn) ui.stopBtn.style.display = state.busy ? 'grid' : 'none';
+  if (ui.syncSendState) ui.syncSendState();
   if (ui.updateJump) ui.updateJump();
   // ---- 增量渲染：只改动变化的那几条，避免整列表重建导致抖动 / 图片重新取回 ----
   const items = [];
@@ -204,28 +207,61 @@ function paint() {
 
 function renderSession(wrap) {
   if (state.rec) cancelVoiceInput();
-  const back = el('button', { class:'ico', text:'‹', title:'返回会话列表', onclick: () => {
+  const termMode = isTerminalSession();
+  const leave = () => {
     try { state.live && state.live.close(); } catch {}
     clearInterval(state.poll);
+    cleanupTerminalSession(true);
     state.view = 'list'; ui.sessionId = null; render(); refreshAll();
-  }});
+  };
+  const back = el('button', { class:'ico', text:'‹', title:'返回会话列表', onclick: leave });
   const dot = el('span', {
     class: state.stream === 'open' ? 'dot run' : 'dot',
     title: state.stream === 'open' ? '实时已连接' : '连接中…',
   });
-  const more = el('button', { class:'ico', text:'⋯', onclick: () => openSheet([
+  const more = el('button', { class:'ico', text:'⋯', onclick: () => openSheet(termMode ? [
+    { label:'刷新消息', icon:'⟳', run: () => refreshTerminalSession() },
+    { label:'文件', icon:'📁', run: () => openFileDrawer(state.sessionCwd || '') },
+    { label:'原始终端', icon:'>_', run: () => openTerminal(state.termPane.paneId, state.sessionCwd, { rawOnly:true }) },
+    { label:'重新加载', icon:'↻', run: reloadApp },
+    { label:'回到列表', icon:'‹', run: leave },
+  ] : [
     { label:'刷新消息', icon:'⟳', run: () => loadMessages(true) },
     { label:'文件', icon:'📁', run: () => openFileDrawer(state.sessionCwd || '') },
     { label:'重新加载', icon:'↻', run: reloadApp },
     { label:'恢复链接', icon:'🔗', run: openRecovery },
-    { label:'回到列表', icon:'‹', run: () => { state.live?.close(); clearInterval(state.poll); state.view='list'; ui.sessionId=null; render(); refreshAll(); } },
+    { label:'回到列表', icon:'‹', run: leave },
   ]) });
-  wrap.append(headerEl(el('span', { class:'httl' }, dot, el('span', { class:'httltext', text: state.sessionTitle })), back, more));
+  // 终端会话顶栏：标题保留，右侧多一个原始终端逃生口；右侧改成自适应宽度
+  const rawTerm = termMode
+    ? el('button', {
+        class:'drbtn', text:'终端', title:'打开原始终端',
+        onclick: () => openTerminal(state.termPane.paneId, state.sessionCwd, { rawOnly:true }),
+      })
+    : null;
+  const right = rawTerm
+    ? el('div', { style:'display:flex;align-items:center;justify-content:flex-end;gap:2px' }, rawTerm, more)
+    : more;
+  const head = headerEl(el('span', { class:'httl' }, dot, el('span', { class:'httltext', text: state.sessionTitle })), back, right);
+  if (termMode) head.style.gridTemplateColumns = '44px 1fr auto';
+  wrap.append(head);
   const metabar = el('div', { class:'metabar' });
 
   // 标题下的会话用量（数据来自 /session/stats 的 sessionStats）
   function paintMeta() {
     if (!metabar) return;
+    if (isTerminalSession()) {
+      const t = state.termPane;
+      const st = t.status;
+      const label = st === 'working' ? '运行中' : st === 'blocked' ? '等你确认' : '空闲';
+      metabar.style.display = '';
+      metabar.replaceChildren(
+        el('span', { class: st === 'working' ? 'run' : '', text: label }),
+        t.kind ? el('span', { text: t.kind === 'dsh' ? 'DSH' : t.kind }) : null,
+        t.cwd ? el('span', { text: t.cwd, title: t.cwd, style:'max-width:min(72vw,420px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }) : null,
+      );
+      return;
+    }
     const s = state.sessStats;
     const c = state.ctxInfo || {};
     metabar.replaceChildren();
@@ -261,6 +297,7 @@ function renderSession(wrap) {
     for (const p of parts) metabar.append(p);
   }
   async function loadSessionStats() {
+    if (isTerminalSession()) return;   // 终端会话不请求宿主 /session/stats
     if (isAcpSession(state.sessionId)) return;
     try {
       const r = await api('/api/mobile/v1/session/stats?sessionId=' + encodeURIComponent(state.sessionId));
@@ -292,6 +329,7 @@ function renderSession(wrap) {
   loadSessionStats();
   // 点用量条看上下文构成
   metabar.addEventListener('click', () => {
+    if (isTerminalSession()) { toast(state.sessionCwd || '终端会话'); return; }
     const c = state.ctxInfo;
     if (!c || !c.breakdown) { toast('还没有上下文数据'); return; }
     const b = c.breakdown;
@@ -363,8 +401,8 @@ function renderSession(wrap) {
       for (const n of nodes) slashBox.append(n);
     };
 
-    // /指令
-    if (/^\/[^\s]*$/.test(t)) {
+    // /指令（宿主命令面板；终端会话没有这套命令，跳过 /commands 请求）
+    if (!isTerminalSession() && /^\/[^\s]*$/.test(t)) {
       const q = t.slice(1).toLowerCase();
       const list = await ensureCommands();
       const hits = list.filter(c => String(c.name || '').toLowerCase().includes(q)).slice(0, 8);
@@ -469,7 +507,8 @@ function renderSession(wrap) {
   let composerHasText = false;
   function syncSendDisabled() {
     const blocked = !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
-    sendBtn.disabled = blocked || !composerHasText;
+    const termBusy = isTerminalSession() && state.busy;   // 终端没有排队机制，跑完再发
+    sendBtn.disabled = blocked || !composerHasText || termBusy;
     sendBtn.classList.toggle('off', !composerHasText);
   }
   function syncInputButtons() {
@@ -657,6 +696,31 @@ function renderSession(wrap) {
     const sendTitle = state.sessionTitle;
     if (!sid) return;
     const sameSession = () => state.view === 'session' && state.sessionId === sid && ui.sessionId === sid;
+
+    // 终端会话：不走宿主 session/send，也没有附件上传；文本交给 /agents/*
+    if (isTerminalSession()) {
+      const plain = getText().trim();
+      if (!plain || sendBtn.disabled) return;
+      if (state.speaking) stopSpeak();
+      state.autoReadPending = false;
+      state.sending = true;
+      syncSendDisabled();
+      clearText();
+      saveDraft(sid, '');
+      const ok = await sendTerminalMessage(plain);
+      state.sending = false;
+      if (!ok && sameSession()) {
+        ta.textContent = plain;
+        saveDraft(sid, plain);
+        syncInputButtons();
+        try { caretToEnd(); ta.focus(); } catch {}
+      } else if (sameSession()) {
+        try { ta.blur(); } catch {}
+      }
+      if (sameSession()) syncInputButtons();
+      return;
+    }
+
     const text = getText().trim();
     const atts = state.pending.slice();
     if ((!text && !atts.length) || sendBtn.disabled) return;
@@ -810,7 +874,10 @@ function renderSession(wrap) {
 
 
   // 中断运行：正在跑的时候才出现
-  const stopBtn = el('button', { class:'stop', text:'■', title:'中断运行', onclick: () => stopRun() });
+  const stopBtn = el('button', { class:'stop', text:'■', title:'中断运行',
+    onclick: () => { if (isTerminalSession()) stopTerminalSession(); else stopRun(); } });
+  const plusBtn = el('button', { class:'plus', text:'+', onclick: () => fileInput.click() });
+  if (termMode) plusBtn.style.display = 'none';   // 终端 bridge 不支持图片/附件上传
   const qDock = el('div', { class:'qdock' });
   // 编辑排队消息时的提示条：文本进输入框，附件留在队列里（走宿主的 edit 动作）
   const editBar = el('div', { class:'qeditbar' });
@@ -830,19 +897,36 @@ function renderSession(wrap) {
   };
   const permBtn = el('button', { type:'button', class:'chip2 permchip', title:'调整会话权限', onclick: () => openPermissionPicker() });
   function paintPerm() {
-    if (isAcpSession(state.sessionId)) {
-      const hasModes = Array.isArray(state.acpModeOptions) && state.acpModeOptions.length > 0;
-      permBtn.style.display = hasModes ? '' : 'none';
-      if (!hasModes) return;
+    const term = isTerminalSession();
+    if (term) {
+      // 只有 DSH 终端有 `--permission-mode`；普通 shell / Gemini / Claude 终端不显示权限 chip
+      const isDsh = !!(state.termPane && state.termPane.kind === 'dsh');
+      if (isDsh && permBtn.parentElement !== chips) chips.append(permBtn);
+      permBtn.style.display = isDsh ? '' : 'none';
+      if (!isDsh) return;
+    } else {
+      if (permBtn.parentElement !== chips) chips.append(permBtn);
+      if (isAcpSession(state.sessionId)) {
+        const hasModes = Array.isArray(state.acpModeOptions) && state.acpModeOptions.length > 0;
+        permBtn.style.display = hasModes ? '' : 'none';
+        if (!hasModes) return;
+      } else {
+        permBtn.style.display = '';
+      }
     }
-    const m = permMeta(state.permCurrent);
-    const danger = state.permCurrent === 'danger-full-access' || state.permCurrent === 'auto';
+    const current = term
+      ? (state.permCurrent || (state.termPane && state.termPane.permissionMode) || 'workspace-write')
+      : state.permCurrent;
+    const m = permMeta(current);
+    const danger = current === 'danger-full-access' || current === 'auto';
     const icon = danger ? NAV_ICONS.unlock : NAV_ICONS.shield;
     permBtn.innerHTML = `<span class="ci">${icon}</span><b>${m.short}</b>`;
     permBtn.title = '会话权限：' + m.label;
     permBtn.classList.toggle('danger', danger);
   }
-  const chips = el('div', { class:'chips' }, modelRow, effortRow, permBtn);
+  const chips = termMode
+    ? el('div', { class:'chips' }, state.termPane && state.termPane.kind === 'dsh' ? permBtn : null)
+    : el('div', { class:'chips' }, modelRow, effortRow, permBtn);
   paintPerm();
   async function choosePermission(name, label) {
     if (name === 'danger-full-access') {
@@ -859,6 +943,16 @@ function renderSession(wrap) {
     await applyPermission(name, label);
   }
   async function applyPermission(name, label) {
+    // 终端会话不走宿主 /commands 或 /session/send：权限是 bridge 启动 dsh 时的参数
+    if (isTerminalSession()) {
+      try {
+        const synced = await setTerminalPermission(name);
+        if (synced) toast('已切换到：' + label);
+      } catch (e) {
+        toast('切换权限失败：' + (e.message || e));
+      }
+      return;
+    }
     try {
       // 先确认宿主确实注册了 /permission：不认识时 /session/send 会把整行当普通消息发给模型
       const cmds = await api('/api/mobile/v1/commands?sessionId=' + encodeURIComponent(state.sessionId));
@@ -879,7 +973,9 @@ function renderSession(wrap) {
     }
   }
   function openPermissionPicker() {
-    const cur = state.permCurrent || '';
+    const cur = isTerminalSession()
+      ? (state.permCurrent || (state.termPane && state.termPane.permissionMode) || 'workspace-write')
+      : (state.permCurrent || '');
     if (isAcpSession(state.sessionId)) {
       const modes = state.acpModeOptions || [];
       if (!modes.length) { toast('当前会话不支持切换权限模式'); return; }
@@ -912,7 +1008,7 @@ function renderSession(wrap) {
       icon: o.icon,
       run: () => choosePermission(o.value, o.label),
     }));
-    if (cur && cur !== 'workspace-write' && cur !== 'danger-full-access') {
+    if (!isTerminalSession() && cur && cur !== 'workspace-write' && cur !== 'danger-full-access') {
       items.unshift({ label:'当前：' + permMeta(cur).label, icon:'🛡', run: () => {} });
     }
     openSheet(items, '会话权限 · ' + (permMeta(cur).label || '未知'));
@@ -927,7 +1023,7 @@ function renderSession(wrap) {
     strip,
     el('div', { class:'composer' }, ta,
       el('div', { class:'crow' },
-        el('button', { class:'plus', text:'+', onclick: () => fileInput.click() }),
+        plusBtn,
         chips,        el('div', { class:'sendgroup' }, stopBtn, micBtn, sendBtn))),
     fileInput,
     metabar,
@@ -949,7 +1045,7 @@ function renderSession(wrap) {
     if (!far) state.unseen = 0;
     // 记录「用户是不是在看最新消息」：键盘弹起、窗口缩放、贴底校正都靠它判断
     if (ui && ui.body === body) ui.atBottom = distance < 90;
-    if (distance < 90) markSessionSeen(state.sessionId);
+    if (distance < 90 && !isTerminalSession()) markSessionSeen(state.sessionId);
     updateJump();
   }, { passive: true });
 
@@ -968,7 +1064,7 @@ function renderSession(wrap) {
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
     qDock, editBar, jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
-  if (isAcpSession(state.sessionId)) paintMeta();
+  if (isAcpSession(state.sessionId) || isTerminalSession()) paintMeta();
 
   // 首次绘制必须等 wrap 挂进 #root 之后：render() 在 renderSession 返回后才 append，
   // 而 paintSession 对未连接的 body 会直接 return。以前返回子代理只读页时这里画不出来，
@@ -1172,7 +1268,7 @@ function msgActions(m, alignRight) {
       html: speakBtnHtml(on),
     }));
   }
-  if (seq !== null && seq > 0) {
+  if (!isTerminalSession() && seq !== null && seq > 0) {
     row.append(el('button', { html: icFork + '<span>分支</span>', onclick: (e) => { e.stopPropagation(); forkSessionAt(m, seq); } }));
   }
   return row;
