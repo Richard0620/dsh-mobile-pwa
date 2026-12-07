@@ -18,7 +18,7 @@ import { renderSubagentBar, subagentBarItem } from '../features/subagents.js';
 import { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } from '../features/queue-cards.js';
 import { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } from '../features/session-actions.js';
 import { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } from '../features/acp.js';
-import { cleanupTerminalSession, isTerminalSession, refreshTerminalSession, sendTerminalMessage, setTerminalPermission, stopTerminalSession } from '../features/terminal-session.js';
+import { clearTerminalError, clearTerminalMessages, cleanupTerminalSession, isTerminalSession, refreshTerminalSession, retryLastTerminalMessage, sendTerminalMessage, setTerminalPermission, stopTerminalSession } from '../features/terminal-session.js';
 import { openTerminal } from '../features/terminal.js';
 import { loadMessages, refreshAll } from '../features/sync.js';
 
@@ -181,6 +181,7 @@ function paintSession({ scroll = 'auto' } = {}) {
   else if (ui.sendBtn) ui.sendBtn.disabled = !!ui.takeoverLocked || !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
   // F6：每帧同步「电脑端运行中 → 只读 / 已接管」条子，以及输入框和发送按钮的可用态
   ui.paintTakeover?.();
+  ui.paintTermErr?.();   // B7：终端错误条（重试 / 关闭）
   // 运行状态只保留 dock 里这一条（F1：步数 / 进度条 / 完成提示都在 paintProg 里）
   paintProg();
   syncBusyTicker();
@@ -223,6 +224,8 @@ function renderSession(wrap) {
   });
   const more = el('button', { class:'ico', text:'⋯', onclick: () => openSheet(termMode ? [
     { label:'刷新消息', icon:'⟳', run: () => refreshTerminalSession() },
+    { label:'重新生成上一条', icon:'↻', run: () => retryLastTerminalMessage() },
+    { label:'清空当前记录', icon:'🗑', run: () => openInfoBox('清空当前记录？', [['说明', '仅清空当前页面的消息显示，不关闭远端终端进程']], [{ label:'清空', run: () => clearTerminalMessages() }, { label:'取消', run: () => {} }]) },
     { label:'文件', icon:'📁', run: () => openFileDrawer(state.sessionCwd || '') },
     { label:'原始终端', icon:'>_', run: () => openTerminal(state.termPane.paneId, state.sessionCwd, { rawOnly:true }) },
     { label:'重新加载', icon:'↻', run: reloadApp },
@@ -943,6 +946,30 @@ function renderSession(wrap) {
     syncSendDisabled();
   }
 
+  // ---- B7 终端错误条：复用 .qeditbar 的边框 / 底色 / 字号，文字走 --bad ----
+  const termErrBar = el('div', { class:'qeditbar' });
+  const termErrMsgStyle = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bad)';
+  let termErrShown = '';
+  function paintTermErr() {
+    const err = isTerminalSession() && state.termPane ? String(state.termPane.lastError || '') : '';
+    if (!err) {
+      if (termErrShown) {
+        termErrShown = '';
+        termErrBar.style.display = 'none';
+        termErrBar.replaceChildren();
+      }
+      return;
+    }
+    if (err === termErrShown) return;
+    termErrShown = err;
+    termErrBar.style.display = 'flex';
+    termErrBar.replaceChildren(
+      el('span', { style:termErrMsgStyle, title:err, text:'终端错误：' + err }),
+      el('button', { type:'button', class:'qmini', text:'重试', onclick: () => retryLastTerminalMessage() }),
+      el('button', { type:'button', class:'qmini', text:'×', title:'关闭', onclick: () => clearTerminalError() }),
+    );
+  }
+
   // 会话权限：读 projections.permissions，切换走宿主 /permission 命令（不发给模型）
   const permMeta = (name) => {
     const map = {
@@ -1083,6 +1110,7 @@ function renderSession(wrap) {
     voiceBar,
     strip,
     takeoverBar,
+    termErrBar,
     el('div', { class:'composer' }, ta,
       el('div', { class:'crow' },
         plusBtn,
@@ -1126,8 +1154,10 @@ function renderSession(wrap) {
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
     qDock, editBar, takeoverBar, paintTakeover, takeoverLocked,
+    paintTermErr,
     jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
   paintTakeover();
+  paintTermErr();
   if (isAcpSession(state.sessionId) || isTerminalSession()) paintMeta();
 
   // 首次绘制必须等 wrap 挂进 #root 之后：render() 在 renderSession 返回后才 append，

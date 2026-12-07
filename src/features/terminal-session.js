@@ -10,6 +10,8 @@ import { syncBadge } from '../core/badge.js';
 const TERM = {
   gen: 0,
   streamCtrl: null,     // /agents/dsh/stream 的 AbortController
+  streamRetryTimer: null, // 流断线后的重连定时器
+  streamRetryCount: 0,    // 连续重连次数（连上并收到事件后清零）
   poll: null,           // 非 DSH：/chat + /snapshot 2s 轮询
   statusPoll: null,     // DSH：/snapshot 2.5s 轮询
   dshBase: [],          // DSH 持久消息（不含流式中的那条）
@@ -66,6 +68,14 @@ async function fetchJson(path, opts = {}) {
 
 function isTerminalSession() {
   return Boolean(state.termPane);
+}
+
+// bridge 的 error 有字符串和 { message } 两种形态；统一成可展示的一行
+function termErrorText(raw) {
+  if (!raw) return '';
+  if (typeof raw === 'string') return raw;
+  if (typeof raw.message === 'string') return raw.message;
+  try { return JSON.stringify(raw); } catch { return String(raw); }
 }
 
 function setBusy(on) {
@@ -460,6 +470,8 @@ function applyDshState(j, pane) {
   if (j && j.cwd) setCwd(j.cwd);
   if (state.termPane) {
     state.termPane.kind = 'dsh';
+    // 上一轮失败的原因由 bridge 的 /dsh/state 带回来，供会话页错误条展示
+    if (j && j.error) state.termPane.lastError = termErrorText(j.error);
     // 旧版 bridge 不返回 permissionMode：保留本机当前值，默认工作区写入
     const mode = validTermPermission(j && j.permissionMode)
       || validTermPermission(state.termPane.permissionMode)
@@ -493,9 +505,11 @@ async function loadDshState(pane, gen) {
 function handleDshEvent(ev, pane, gen) {
   if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
   if (!ev || ev.type === 'ping') return;
+  TERM.streamRetryCount = 0;   // 真正收到事件才算连上，清零退避计数
   if (!TERM.live) TERM.live = { text: '', tools: [] };
   const t = ev.type;
   if (t === 'text') {
+    state.termPane.lastError = '';
     TERM.live.text = (TERM.live.text ? TERM.live.text + '\n\n' : '') + String(ev.text || '');
     setTermStatus('working');
   } else if (t === 'thinking') {
@@ -507,10 +521,15 @@ function handleDshEvent(ev, pane, gen) {
     TERM.live.tools.push({ type: 'tool-result', name: String(ev.tool || ev.name || ''), input: '' });
   } else if (t === 'status') {
     if (ev.phase === 'step_start') setTermStatus('working');
+  } else if (t === 'error') {
+    state.termPane.lastError = termErrorText(ev.error || ev.message || ev.text) || '终端返回错误';
   } else if (t === 'final') {
     if (typeof ev.text === 'string' && ev.text) TERM.live.text = ev.text;
   } else if (t === 'done') {
-    if (ev.message) TERM.dshBase.push(dshMessage(ev.message, pane, TERM.dshBase.length));
+    if (ev.message) {
+      TERM.dshBase.push(dshMessage(ev.message, pane, TERM.dshBase.length));
+      state.termPane.lastError = '';
+    }
     TERM.live = null;
     setBusy(false);
     syncDshMessages();   // 完成通知正文要用刚 push 进来的那条 assistant 回复
@@ -525,11 +544,46 @@ function handleDshEvent(ev, pane, gen) {
   paint();
 }
 
+const STREAM_RETRY_DELAYS = [1500, 3000, 6000];
+const STREAM_RETRY_MAX = 5;
+
+function dshPaneCurrent(pane, gen) {
+  return gen === TERM.gen && !!state.termPane && state.termPane.paneId === pane
+    && state.termPane.kind === 'dsh';
+}
+
+// 流异常断开后的退避重连：1.5s → 3s → 6s，最多连续 5 次。
+// 只有新事件真正到达（handleDshEvent）或手动刷新才会把计数清零。
+function scheduleDshReconnect(pane, gen) {
+  if (TERM.streamRetryTimer || TERM.streamCtrl || !dshPaneCurrent(pane, gen)) return;
+  if (TERM.streamRetryCount >= STREAM_RETRY_MAX) {
+    toast('终端流已断开，请手动刷新');
+    return;
+  }
+  const delay = STREAM_RETRY_DELAYS[Math.min(TERM.streamRetryCount, STREAM_RETRY_DELAYS.length - 1)];
+  TERM.streamRetryCount += 1;
+  TERM.streamRetryTimer = setTimeout(() => {
+    TERM.streamRetryTimer = null;
+    if (!dshPaneCurrent(pane, gen) || TERM.streamCtrl) return;
+    startDshStream(pane, gen);
+    loadDshState(pane, gen).catch(() => {});
+  }, delay);
+}
+
 function startDshStream(pane, gen) {
   if (TERM.streamCtrl) return;
   const ctrl = new AbortController();
   TERM.streamCtrl = ctrl;
-  TERM.refresh = () => { loadDshState(pane, gen).catch(() => {}); };
+  TERM.refresh = () => {
+    // 手动刷新是用户主动动作：清零退避计数并立即重开流
+    TERM.streamRetryCount = 0;
+    if (TERM.streamRetryTimer) {
+      clearTimeout(TERM.streamRetryTimer);
+      TERM.streamRetryTimer = null;
+    }
+    loadDshState(pane, gen).catch(() => {});
+    if (dshPaneCurrent(pane, gen) && !TERM.streamCtrl) startDshStream(pane, gen);
+  };
   fetch('/agents/dsh/stream?pane=' + encodeURIComponent(pane), {
     headers: headersFor(false),
     signal: ctrl.signal,
@@ -556,13 +610,13 @@ function startDshStream(pane, gen) {
         }
       }
     })
-    .catch((e) => {
-      if (ctrl.signal.aborted) return;
-      if (gen === TERM.gen) toast('终端流断开：' + (e.message || e));
+    .catch(() => {
+      // 网络异常或服务端提前断开：统一交给 finally 里的退避重连，不在这里刷 toast
     })
     .finally(() => {
       if (TERM.streamCtrl === ctrl) TERM.streamCtrl = null;
       if (gen === TERM.gen) loadDshState(pane, gen).catch(() => {});
+      if (!ctrl.signal.aborted) scheduleDshReconnect(pane, gen);
     });
 }
 
@@ -771,6 +825,7 @@ function openTerminalSession(paneId, meta = {}) {
     status: normStatus(meta.status),
     blockedTail: '',
     dshSessionId: '',
+    lastError: '',
     permissionMode,
   };
   state.messages = [];
@@ -835,6 +890,11 @@ function cleanupTerminalSession(clearPane = false) {
     try { TERM.streamCtrl.abort(); } catch {}
     TERM.streamCtrl = null;
   }
+  if (TERM.streamRetryTimer) {
+    clearTimeout(TERM.streamRetryTimer);
+    TERM.streamRetryTimer = null;
+  }
+  TERM.streamRetryCount = 0;
   clearInterval(TERM.poll);
   TERM.poll = null;
   clearInterval(TERM.statusPoll);
@@ -865,6 +925,7 @@ async function sendTerminalMessage(text) {
   const t = state.termPane;
   const msg = String(text || '').trim();
   if (!t || !msg) return false;
+  t.lastError = '';   // 发新消息即认为上一条错误已翻篇
   const pane = t.paneId;
   const gen = TERM.gen;
   const opt = {
@@ -928,6 +989,38 @@ async function sendTerminalMessage(text) {
     toast('发送失败：' + (e.message || e));
     return false;
   }
+}
+
+// 最后一条用户消息重发：失败后点「重试」或菜单「重新生成上一条」都走这里。
+async function retryLastTerminalMessage() {
+  if (!state.termPane) { toast('没有可重试的消息'); return false; }
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i];
+    if (!m || m.role !== 'user') continue;
+    const text = messageText(m).trim();
+    if (!text) continue;
+    return sendTerminalMessage(text);
+  }
+  toast('没有可重试的消息');
+  return false;
+}
+
+function clearTerminalError() {
+  if (!state.termPane) return;
+  state.termPane.lastError = '';
+  paint();
+}
+
+// 只清当前页面的消息展示，不关闭 bridge 里的远端终端 / DSH 进程。
+function clearTerminalMessages() {
+  if (!state.termPane) return;
+  TERM.dshBase = [];
+  TERM.live = null;
+  TERM.localSent = [];
+  state.messages = [];
+  state.termPane.lastError = '';
+  paint();
+  toast('已清空当前显示记录');
 }
 
 // 终端会话权限：本地立即生效，并同步给 bridge（下一轮 dsh 进程启动时带 --permission-mode）。
@@ -1006,11 +1099,14 @@ function refreshTerminalSession() {
 }
 
 export {
+  clearTerminalError,
+  clearTerminalMessages,
   cleanupTerminalSession,
   detectScreenApproval,
   isTerminalSession,
   openTerminalSession,
   refreshTerminalSession,
+  retryLastTerminalMessage,
   sendTerminalKey,
   sendTerminalMessage,
   setTerminalPermission,
