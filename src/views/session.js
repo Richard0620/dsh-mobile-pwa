@@ -1,5 +1,5 @@
 import { render } from '../core/bus.js';
-import { resetUi, state, ui, uuid } from '../core/state.js';
+import { isDesktopRunning, resetUi, state, ui, uuid } from '../core/state.js';
 import { copyText, decorateCodeCopies, el } from '../core/dom.js';
 import { toast } from '../core/toast.js';
 import { dayKeyOf, fmtDayLabel, fmtExactTime, fmtMsgTime, fmtTok, getDrafts, isVideoFile, isVideoName, saveDraft } from '../core/format.js';
@@ -178,7 +178,9 @@ function paintSession({ scroll = 'auto' } = {}) {
     }
   }
   if (ui.syncSendState) ui.syncSendState();
-  else if (ui.sendBtn) ui.sendBtn.disabled = !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
+  else if (ui.sendBtn) ui.sendBtn.disabled = !!ui.takeoverLocked || !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
+  // F6：每帧同步「电脑端运行中 → 只读 / 已接管」条子，以及输入框和发送按钮的可用态
+  ui.paintTakeover?.();
   // 运行状态只保留 dock 里这一条（F1：步数 / 进度条 / 完成提示都在 paintProg 里）
   paintProg();
   syncBusyTicker();
@@ -505,8 +507,10 @@ function renderSession(wrap) {
   // 🎙 和 ↑ 常驻：空输入时 ↑ 半透明不响应，有文字/附件时 ↑ 正常；麦克风一直可见，
   // 但输入非空或设置关掉「按住说话」时按住不启动识别（静默）。
   let composerHasText = false;
+  // F6：电脑端运行且用户还没接管时，输入框只读，发送按钮也要一起锁住
+  let takeoverLocked = false;
   function syncSendDisabled() {
-    const blocked = !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
+    const blocked = takeoverLocked || !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
     const termBusy = isTerminalSession() && state.busy;   // 终端没有排队机制，跑完再发
     sendBtn.disabled = blocked || !composerHasText || termBusy;
     sendBtn.classList.toggle('off', !composerHasText);
@@ -695,6 +699,7 @@ function renderSession(wrap) {
     const sid = state.sessionId;
     const sendTitle = state.sessionTitle;
     if (!sid) return;
+    if (takeoverLocked) return;   // F6：未接管时输入框只读，发送入口也一起挡住
     const sameSession = () => state.view === 'session' && state.sessionId === sid && ui.sessionId === sid;
 
     // 终端会话：不走宿主 session/send，也没有附件上传；文本交给 /agents/*
@@ -882,6 +887,62 @@ function renderSession(wrap) {
   // 编辑排队消息时的提示条：文本进输入框，附件留在队列里（走宿主的 edit 动作）
   const editBar = el('div', { class:'qeditbar' });
 
+  // ---- F6 接管 / 交还：电脑端正在跑时，手机端先只读，用户明确点「接管」后才能发 ----
+  // 复用 .qeditbar 的边框 / 底色 / 字号，颜色全部走 token；只在内联样式里做布局。
+  const takeoverBar = el('div', { class:'qeditbar takeoverbar' });
+  const takeoverMsgStyle = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+  let takeoverMode = '';   // '' = 隐藏；readonly = 电脑端在跑且未接管；taken = 已接管
+  const setTakeoverEditable = (editable) => {
+    if (editable) {
+      ta.setAttribute('contenteditable', 'true');
+      ta.removeAttribute('aria-readonly');
+    } else {
+      ta.setAttribute('contenteditable', 'false');
+      ta.setAttribute('aria-readonly', 'true');
+      try { ta.blur(); } catch {}
+    }
+  };
+  function paintTakeover() {
+    const sid = state.sessionId;
+    const desktopRunning = isDesktopRunning(sid);
+    const taken = !!(sid && state.takenOver.has(sid));
+    // 桌面端这一轮跑完：清掉本会话的接管标记；下次再跑时重新从只读开始
+    if (!desktopRunning && taken) state.takenOver.delete(sid);
+    const mode = !desktopRunning ? '' : (taken ? 'taken' : 'readonly');
+    takeoverLocked = mode === 'readonly';
+    if (ui && ui.sessionId === state.sessionId) ui.takeoverLocked = takeoverLocked;
+    if (mode !== takeoverMode) {
+      takeoverMode = mode;
+      if (!mode) {
+        takeoverBar.style.display = 'none';
+        takeoverBar.replaceChildren();
+        setTakeoverEditable(true);
+      } else {
+        takeoverBar.style.display = 'flex';
+        takeoverBar.replaceChildren();
+        setTakeoverEditable(mode === 'taken');
+        takeoverBar.append(
+          el('span', { style:takeoverMsgStyle, text: mode === 'readonly' ? '电脑端运行中 · 当前只读' : '已接管会话' }),
+          mode === 'readonly'
+            ? el('button', { type:'button', class:'qmini primary', text:'接管', onclick: () => {
+                if (!state.sessionId) return;
+                state.takenOver.add(state.sessionId);
+                paintTakeover();
+              } })
+            : el('button', { type:'button', class:'qmini', text:'交还', onclick: () => {
+                if (!state.sessionId) return;
+                state.takenOver.delete(state.sessionId);
+                paintTakeover();
+              } }),
+        );
+      }
+    } else {
+      // 状态没变也要兜底：只读标记、发送按钮始终跟当前模式一致
+      setTakeoverEditable(!takeoverLocked);
+    }
+    syncSendDisabled();
+  }
+
   // 会话权限：读 projections.permissions，切换走宿主 /permission 命令（不发给模型）
   const permMeta = (name) => {
     const map = {
@@ -1021,6 +1082,7 @@ function renderSession(wrap) {
     editBar,
     voiceBar,
     strip,
+    takeoverBar,
     el('div', { class:'composer' }, ta,
       el('div', { class:'crow' },
         plusBtn,
@@ -1063,7 +1125,9 @@ function renderSession(wrap) {
   resetUi({ sessionId: state.sessionId, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
-    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+    qDock, editBar, takeoverBar, paintTakeover, takeoverLocked,
+    jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+  paintTakeover();
   if (isAcpSession(state.sessionId) || isTerminalSession()) paintMeta();
 
   // 首次绘制必须等 wrap 挂进 #root 之后：render() 在 renderSession 返回后才 append，
