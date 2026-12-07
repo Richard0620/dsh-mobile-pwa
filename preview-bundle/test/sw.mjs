@@ -345,8 +345,15 @@ check('预览前缀的请求从不写缓存（caches 里没有预览 URL）', ()
 
 {
   const post = new Request('https://dsh.example/preview/f13/__preview/abc/x', { method: 'POST', body: '1' })
-  const { respondedCount } = dispatchFetch(post)
-  check('__preview/ 只处理 GET/HEAD：POST 原样放行', () => assert.equal(respondedCount, 0))
+  const { responded } = dispatchFetch(post)
+  assert.ok(responded, 'F14: __preview/ POST 应被拦截改写并补头')
+  await responded
+  const call = fetchCalls.at(-1)
+  check('F14: __preview/ POST 改写到宿主前缀并补凭据头', () => {
+    assert.equal(call.url, 'https://dsh.example/api/mobile/v1/preview/abc/x')
+    assert.equal(call.headers['x-dsh-instance'], 'iid-3')
+    assert.equal(call.headers['authorization'], 'Bearer tok-3')
+  })
 }
 
 {

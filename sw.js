@@ -42,18 +42,16 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
-  // F13 端口预览：iframe 的文档与子资源都是 GET/HEAD，才需要补头。
-  if (e.request.method === 'GET' || e.request.method === 'HEAD') {
-    // 预览环境：SW scope 可能是 /preview/f13/，iframe 用 scope 内的
-    // <scope>__preview/<ticket>/<path>；这里改写成宿主的绝对前缀，再复用同一个
-    // previewProxyFetch（补头 / 404 / 网络错误兜底全部不变）。
+  // F13/F14 端口预览：GET/HEAD 与可写交互方法（POST/PUT/PATCH/DELETE/OPTIONS）都需要补头并改写 __preview/ 前缀。
+  // 只读 vs 可写的最终门禁在宿主 preview-bundle（未授权的写请求由宿主返回 405），SW 绝不写缓存。
+  const m = e.request.method;
+  if (m === 'GET' || m === 'HEAD' || m === 'POST' || m === 'PUT' || m === 'PATCH' || m === 'DELETE' || m === 'OPTIONS') {
     const inScopePrefix = previewScopePath() + PREVIEW_RELATIVE_MARKER;
     if (url.pathname.startsWith(inScopePrefix)) {
       const rest = url.pathname.slice(inScopePrefix.length) + url.search;
       e.respondWith(previewProxyFetch(e.request, new URL(PREVIEW_PATH + '/' + rest, url.origin).href));
       return;
     }
-    // 生产：直接访问绝对前缀（保留旧入口；和上面这条互不吞）
     if (url.pathname === PREVIEW_PATH || url.pathname.startsWith(PREVIEW_PATH + '/')) {
       e.respondWith(previewProxyFetch(e.request));
       return;
@@ -181,15 +179,22 @@ async function previewProxyFetch(request, targetUrl) {
 
   let forwarded = request;
   try {
-    // iframe 的文档/子资源都是 GET/HEAD，克隆成带新头的请求是安全的。
-    forwarded = targetUrl === undefined
-      ? new Request(request, { headers })
-      : new Request(targetUrl, {
+    const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
+    if (!hasBody && targetUrl === undefined) {
+      forwarded = new Request(request, { headers });
+    } else {
+      const init = {
         method: request.method,
         headers,
         redirect: 'follow',
         credentials: request.credentials,
-      });
+      };
+      if (hasBody) {
+        const buf = await request.clone().arrayBuffer();
+        if (buf && buf.byteLength) init.body = buf;
+      }
+      forwarded = new Request(targetUrl === undefined ? request.url : targetUrl, init);
+    }
   } catch {}
 
   let response;

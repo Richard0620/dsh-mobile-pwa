@@ -161,6 +161,14 @@
   .pvctl{position:absolute;top:calc(10px + var(--safe-t));right:calc(12px + env(safe-area-inset-right, 0px));
     z-index:6;display:flex;flex-direction:column;align-items:flex-end;gap:8px}
   .pvstage.warned .pvctl{top:calc(48px + var(--safe-t))}
+  /* 顶栏「只读 / 可交互」开关：复用 .drbtn 的胶囊外形，只补紧凑高度与开启态 token 配色 */
+  .pvperm{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 12px;
+    font:600 11.5px/1 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.02em;
+    color:var(--dim);box-shadow:var(--shadow-card);
+    transition:transform 120ms var(--ease-press),background-color 140ms ease,color 140ms ease}
+  .pvperm.on{color:var(--accent-fg);background:var(--accent);border-color:var(--accent)}
+  .pvperm:active{transform:scale(.94);background:var(--bubble)}
+  .pvperm.on:active{background:var(--accent)}
   /* 常驻返回钮：左上角，规格与 .knob 一致（36×36 / r11 / shadow-card / scale(.90) 按压） */
   .pvback{position:absolute;top:calc(10px + var(--safe-t));left:calc(12px + env(safe-area-inset-left, 0px));
   z-index:6}

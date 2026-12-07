@@ -3,13 +3,18 @@ import { api } from '../core/api.js';
 import { state } from '../core/state.js';
 import { el } from '../core/dom.js';
 import { toast } from '../core/toast.js';
+import { openSheet } from '../components/sheet.js';
 
 // ---------------------------------------------------------------- F13 端口预览
 // 设计稿：docs/design/F13-port-preview/flow-final.html（v3，8 帧）
 // 宿主接口：preview-bundle/README.md
-//   GET  /api/mobile/v1/preview/ports            {ok, ports:[{port,pid,process,ok,status,title?}], enumError?}
-//   POST /api/mobile/v1/preview-ticket {port}    {ok, ticket, expiresIn, path}
+//   GET  /api/mobile/v1/preview/ports             {ok, ports:[{port,pid,process,ok,status,title?}], enumError?}
+//   POST /api/mobile/v1/preview-ticket {port,writable?}  {ok, ticket, writable, expiresIn, path}
 //   GET  /api/mobile/v1/preview/<ticket>/        反代（同源 iframe，不要 sandbox）
+//
+// F14：按端口可开启「可交互」写操作（默认仍只读）。界面用 Map 记住每个端口的
+// 允许写窗口（10 分钟），票过期重发时自动带上 writable: true；离开预览不主动清，
+// 这样 10 分钟内回来还是可交互。表单提交只在当前票 writable 时直接放行。
 //
 // 三段状态机：
 //   ① 端口页：自动列表（扫描中 / 有结果 / 没结果 / 枚举失败四态分开）+ 手动兜底 + 最近用过
@@ -37,6 +42,7 @@ const PREP_DEADLINE_MS = 8000;      // 准备阶段总预算，超了才落「�
 const FIRST_FRAME_MS = 8000;        // 首帧预检超时
 const FRAME_LOAD_MS = 14000;        // iframe 首帧兜底（只提示，不强制失败）
 const GEST_MS = 3000;               // 「从左缘右滑关闭」提示显示时长
+const WRITABLE_TTL_MS = 600000;     // 每个端口「允许交互」记忆 10 分钟
 
 const BACK = '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>';
 const CHEV = '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
@@ -56,6 +62,35 @@ let gestTimer = 0;
 let prepRun = 0;             // 自增 token：异步流程发现它变了就放弃
 let historyPushed = false;   // 进预览时压了一条 history 占位
 let loadAbort = null;        // 首帧预检的 AbortController
+
+// 每端口允许写操作的过期时间（毫秒时间戳）。只存在内存里：刷新页面就回到默认只读，
+// 但同一会话内换个端口再回来，10 分钟内仍然记得。
+const writableUntil = new Map();
+
+function writableUntilOf(port) {
+  const at = Number(writableUntil.get(port)) || 0;
+  if (at <= Date.now()) {
+    if (at) writableUntil.delete(port);
+    return 0;
+  }
+  return at;
+}
+
+function isWritablePort(port) {
+  return writableUntilOf(port) > 0;
+}
+
+function markWritablePort(port) {
+  writableUntil.set(port, Date.now() + WRITABLE_TTL_MS);
+}
+
+function clearWritablePort(port) {
+  writableUntil.delete(port);
+}
+
+function ticketBody(port) {
+  return { port, writable: isWritablePort(port) };
+}
 
 const pv = () => state.preview;
 const isLive = () => state.view === 'preview' && !!state.preview;
@@ -315,6 +350,7 @@ function freshState(port) {
     prepStep: 1,
     prepText: '检查 Service Worker',
     ticket: '',
+    writable: false,       // 当前票是否可写（由宿主 ticket 响应决定）
     loadingPort: 0,
     frameSrc: '',
     frameLoaded: false,
@@ -416,7 +452,7 @@ function portsPage(p) {
     el('button', { class:'ico', type:'button', 'aria-label':'返回', html:BACK, onclick: closePreview }),
     el('div', { class:'hero-main' },
       el('h1', { text:'端口预览' }),
-      el('div', { class:'sub2', text:'电脑上的 127.0.0.1 · 只读' })));
+      el('div', { class:'sub2', text:'电脑上的 127.0.0.1 · 默认只读，可按端口开启交互' })));
   const body = el('div', { class:'pvbody' });
   const { rows, hidden, total } = portRows(p.ports, Boolean(p.showNoise));
   const hasList = rows.length > 0;
@@ -510,7 +546,7 @@ function portsPage(p) {
   else body.append(moreCard(p, recents));
 
   body.append(el('div', { class:'pvsafe', html:
-    '只访问本机 <b>127.0.0.1</b> · <b>只读</b>，只放行 GET/HEAD · 不改任何东西' }));
+    '只访问本机 <b>127.0.0.1</b> · 默认<b>只读</b>，可按端口开启交互 · 写操作 10 分钟内有效' }));
   page.append(hero, body);
   return page;
 }
@@ -659,6 +695,7 @@ async function prepare(port) {
   p.prepStep = 1;
   p.prepText = '检查 Service Worker';
   p.ticket = '';
+  p.writable = false;
   p.frameSrc = '';
   p.frameLoaded = false;
   p.loadCount = 0;
@@ -777,7 +814,7 @@ function publishCredentials() {
 }
 
 // ---------------------------------------------------------------- ③ 发券 + 首帧预检 + 挂 iframe
-async function loadTicketFlow(port, run, retried, quiet) {
+async function loadTicketFlow(port, run, retried, quiet, notice) {
   const p = pv();
   if (!p || !runOk(run)) return;
   if (!quiet) {
@@ -788,11 +825,13 @@ async function loadTicketFlow(port, run, retried, quiet) {
     render();
   }
 
-  // 发券（用现有 api()：自带 authorization + x-dsh-instance）
+  // 发券（用现有 api()：自带 authorization + x-dsh-instance）；按端口记忆决定是否要可写票。
   let ticket = '';
+  let writable = false;
   try {
-    const d = await api(TICKET_PATH, { method:'POST', body: { port } });
+    const d = await api(TICKET_PATH, { method:'POST', body: ticketBody(port) });
     ticket = d && d.ticket ? String(d.ticket) : '';
+    writable = !!(d && d.writable);
     if (!ticket) throw new Error('宿主没有返回 ticket');
   } catch (e) {
     if (!runOk(run)) return;
@@ -802,6 +841,7 @@ async function loadTicketFlow(port, run, retried, quiet) {
   }
   if (!runOk(run)) return;
   p.ticket = ticket;
+  p.writable = writable;
   // 走 SW scope 内的相对前缀（生产/预览环境都能被 SW 接管；见 previewFrameSrc 的注释）
   const src = previewFrameSrc(ticket);
 
@@ -858,7 +898,7 @@ async function loadTicketFlow(port, run, retried, quiet) {
 
   // 401 / 票类错误：首帧静默重发一次券，第二次才落失败页
   if (status === 401 || /ticket|unknown/.test(code)) {
-    if (!retried) { await loadTicketFlow(port, run, true, true); return; }
+    if (!retried) { await loadTicketFlow(port, run, true, true, notice); return; }
     failKind('ticket', port, code);
     return;
   }
@@ -882,6 +922,7 @@ async function loadTicketFlow(port, run, retried, quiet) {
   p.warnOn = false;
   p.diagDismissed = false;
   render();
+  if (notice) toast(notice);
 }
 
 function failTicketError(e, port) {
@@ -1005,6 +1046,7 @@ function backToPorts() {
   p.view = 'ports';
   p.error = null;
   p.ticket = '';
+  p.writable = false;
   p.frameSrc = '';
   p.loadingPort = 0;
   if (!p.ports) p.manualOpen = true;
@@ -1149,7 +1191,16 @@ function readyPage(p) {
       el('span', { html:'SW 正在给请求补实例头<br>这一跳比普通页面慢半拍' })));
 
   const ctl = el('div', { class:'pvctl' },
-    el('button', { class:'knob', type:'button', 'aria-label':'刷新预览', title:'刷新预览', html:REFRESH, onclick: reloadFrame }),
+    el('button', {
+      class: 'drbtn pvperm' + (p.writable ? ' on' : ''),
+      type: 'button',
+      'aria-pressed': p.writable ? 'true' : 'false',
+      'aria-label': p.writable ? '关闭交互模式' : '开启交互模式',
+      title: p.writable ? '当前可交互，点按切回只读' : '当前只读，点按开启交互',
+      text: p.writable ? '可交互' : '只读',
+      onclick: () => toggleWritable(p),
+    }),
+    el('button', { class:'knob', type:'button', 'aria-label':'刷新预览', title:'刷新预览', html:REFRESH, onclick: () => reloadFrame() }),
     el('button', { class:'knob bad', type:'button', 'aria-label':'关闭预览', title:'关闭预览', html:CLOSE, onclick: closePreview }));
 
   // 常驻返回钮（左上角）：子页面里也能退回去。iframe 内有历史就后退一页，
@@ -1209,12 +1260,40 @@ function safeDoc(frame) {
   try { return frame.contentDocument || null; } catch { return null; }
 }
 
-function reloadFrame() {
+function reloadFrame(notice) {
   const p = pv();
   if (!p || !p.port) return;
   const run = ++prepRun;
   p.ticketRetried = false;
-  loadTicketFlow(p.port, run, false, false);
+  loadTicketFlow(p.port, run, false, false, notice);
+}
+
+// 开启交互：先弹确认，再把该端口记 10 分钟并重新换可写票 / 刷新 iframe。
+function askWritable(p) {
+  if (!p || !portOk(p.port)) return;
+  openSheet([
+    { label: '允许交互（10 分钟）', icon: '🔓', run: () => enableWritable(p) },
+  ], `允许向本机端口 :${p.port} 提交数据（POST/PUT/PATCH/DELETE）？10 分钟内有效`);
+}
+
+function enableWritable(p) {
+  if (!p || !isLive() || pv() !== p || !portOk(p.port)) return;
+  markWritablePort(p.port);
+  reloadFrame('已开启交互，请重新提交');
+}
+
+function disableWritable(p) {
+  if (!p || !isLive() || pv() !== p || !portOk(p.port)) return;
+  clearWritablePort(p.port);
+  p.writable = false;
+  reloadFrame('已切回只读');
+}
+
+// 顶栏「只读 / 可交互」切换：开着点一下直接关，关着点一下先确认。
+function toggleWritable(p) {
+  if (!p || !portOk(p.port)) return;
+  if (p.writable) disableWritable(p);
+  else askWritable(p);
 }
 
 // 左上角常驻返回：iframe 内有历史就后退一页（子页面 → 上一页），
@@ -1308,9 +1387,10 @@ function detectProxyError(doc) {
 // 首帧 401：静默重发一次券并重挂 iframe（不落失败页）
 async function silentReissue(p) {
   try {
-    const d = await api(TICKET_PATH, { method:'POST', body: { port: p.port } });
+    const d = await api(TICKET_PATH, { method:'POST', body: ticketBody(p.port) });
     if (!p || !isLive() || !d || !d.ticket) throw new Error('宿主没有返回 ticket');
     p.ticket = String(d.ticket);
+    p.writable = !!d.writable;
     p.frameSrc = previewFrameSrc(p.ticket);
     p.frameLoaded = false;
     p.diag = [];
@@ -1377,8 +1457,13 @@ function onFrameSubmit(e) {
   if (!form || !form.tagName) return;
   const method = String(form.method || 'get').toLowerCase();
   if (method === 'get' || method === 'head') return;
+  const p = pv();
+  // 当前票已经可写：直接放行，交给 iframe 原生提交（SW / 反代负责补头与转发）。
+  if (p && p.writable) return;
   e.preventDefault();
-  toast('预览只支持只读浏览');
+  if (!p) return;
+  // 只读态：先确认，确认后换可写票刷新，再让用户重新提交（表单数据拿不回来）。
+  askWritable(p);
 }
 
 function onFrameError(e) {
