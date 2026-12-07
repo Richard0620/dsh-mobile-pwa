@@ -1278,6 +1278,14 @@
   .pvctl{position:absolute;top:calc(10px + var(--safe-t));right:calc(12px + env(safe-area-inset-right, 0px));
     z-index:6;display:flex;flex-direction:column;align-items:flex-end;gap:8px}
   .pvstage.warned .pvctl{top:calc(48px + var(--safe-t))}
+  /* 顶栏「只读 / 可交互」开关：复用 .drbtn 的胶囊外形，只补紧凑高度与开启态 token 配色 */
+  .pvperm{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 12px;
+    font:600 11.5px/1 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.02em;
+    color:var(--dim);box-shadow:var(--shadow-card);
+    transition:transform 120ms var(--ease-press),background-color 140ms ease,color 140ms ease}
+  .pvperm.on{color:var(--accent-fg);background:var(--accent);border-color:var(--accent)}
+  .pvperm:active{transform:scale(.94);background:var(--bubble)}
+  .pvperm.on:active{background:var(--accent)}
   /* 常驻返回钮：左上角，规格与 .knob 一致（36×36 / r11 / shadow-card / scale(.90) 按压） */
   .pvback{position:absolute;top:calc(10px + var(--safe-t));left:calc(12px + env(safe-area-inset-left, 0px));
   z-index:6}
@@ -1363,7 +1371,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v265';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v267';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -1568,6 +1576,8 @@ const state = {
   pending: [],
   unseen: 0,
   foreign: new Map(),
+  // F6 接管/交还：用户在手机上手动点过「接管」的 sessionId
+  takenOver: new Set(),
   attn: 0,
   searchQ: '',
   searchItems: null,
@@ -1635,6 +1645,25 @@ function uuid() {
   return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
 }
 
+// F6 接管/交还：判断「电脑端正在跑」。只对普通宿主 DSH 会话生效：
+// 终端会话（isTerminalSession）和 ACP 会话（isAcpSession）不参与只读接管。
+// 这里不 import features/terminal-session、features/acp：它们都依赖 core/state，
+// core → features 会形成循环依赖；判定口径与那两个函数保持一致（内联）。
+function isDesktopRunning(sid) {
+  const id = String(sid || '');
+  if (!id) return false;
+  if (state.termPane) return false;            // 等价于 isTerminalSession()
+  if (id.startsWith('acp:')) return false;      // 等价于 isAcpSession(sid)
+  const s = (state.sessions || []).find(x => x && x.sessionId === id);
+  if (!s) return false;
+  const running = s.status === 'running' || s.running === true || state.busy;
+  if (!running) return false;
+  const lt = s.lastTurn || {};
+  const rpcId = String(lt.rpcId || lt.clientMessageId || lt.source || '');
+  if (rpcId && !rpcId.startsWith('mobile:')) return true;
+  return lt.origin === 'desktop';
+}
+
 // ---------------------------------------------------------------- 连接方式（中转 / 局域网）
 // 页面原点只有一个（线上那个 https 域名），但「API 打到哪」可以换：把每条请求前缀换成
 // 探测到的局域网入口，页面、SW、缓存、凭据全都不用动。这样才有真正的自动/手动切换。
@@ -1649,7 +1678,7 @@ const ui = { sessionId:null, body:null, listWrap:null, cardsWrap:null, ta:null, 
 //   - 双击/拖动后的合成 click 不能顺手关掉浮层（用 moved / lastToggle 挡掉）
 //   - 平移边界按「图片显示尺寸 × (scale-1)/2」夹住，放大后不会把图拖出屏幕找不回来
 function resetUi(next) { for (const k of Object.keys(ui)) delete ui[k]; Object.assign(ui, next); }
-return { resetUi, state, ui, uuid };
+return { isDesktopRunning, resetUi, state, ui, uuid };
 })();
 
 // === src/core/dom.js ===
@@ -4615,6 +4644,8 @@ const { syncBadge } = __m8;
 const TERM = {
   gen: 0,
   streamCtrl: null,     // /agents/dsh/stream 的 AbortController
+  streamRetryTimer: null, // 流断线后的重连定时器
+  streamRetryCount: 0,    // 连续重连次数（连上并收到事件后清零）
   poll: null,           // 非 DSH：/chat + /snapshot 2s 轮询
   statusPoll: null,     // DSH：/snapshot 2.5s 轮询
   dshBase: [],          // DSH 持久消息（不含流式中的那条）
@@ -4671,6 +4702,14 @@ async function fetchJson(path, opts = {}) {
 
 function isTerminalSession() {
   return Boolean(state.termPane);
+}
+
+// bridge 的 error 有字符串和 { message } 两种形态；统一成可展示的一行
+function termErrorText(raw) {
+  if (!raw) return '';
+  if (typeof raw === 'string') return raw;
+  if (typeof raw.message === 'string') return raw.message;
+  try { return JSON.stringify(raw); } catch { return String(raw); }
 }
 
 function setBusy(on) {
@@ -5065,6 +5104,8 @@ function applyDshState(j, pane) {
   if (j && j.cwd) setCwd(j.cwd);
   if (state.termPane) {
     state.termPane.kind = 'dsh';
+    // 上一轮失败的原因由 bridge 的 /dsh/state 带回来，供会话页错误条展示
+    if (j && j.error) state.termPane.lastError = termErrorText(j.error);
     // 旧版 bridge 不返回 permissionMode：保留本机当前值，默认工作区写入
     const mode = validTermPermission(j && j.permissionMode)
       || validTermPermission(state.termPane.permissionMode)
@@ -5098,9 +5139,11 @@ async function loadDshState(pane, gen) {
 function handleDshEvent(ev, pane, gen) {
   if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
   if (!ev || ev.type === 'ping') return;
+  TERM.streamRetryCount = 0;   // 真正收到事件才算连上，清零退避计数
   if (!TERM.live) TERM.live = { text: '', tools: [] };
   const t = ev.type;
   if (t === 'text') {
+    state.termPane.lastError = '';
     TERM.live.text = (TERM.live.text ? TERM.live.text + '\n\n' : '') + String(ev.text || '');
     setTermStatus('working');
   } else if (t === 'thinking') {
@@ -5112,10 +5155,15 @@ function handleDshEvent(ev, pane, gen) {
     TERM.live.tools.push({ type: 'tool-result', name: String(ev.tool || ev.name || ''), input: '' });
   } else if (t === 'status') {
     if (ev.phase === 'step_start') setTermStatus('working');
+  } else if (t === 'error') {
+    state.termPane.lastError = termErrorText(ev.error || ev.message || ev.text) || '终端返回错误';
   } else if (t === 'final') {
     if (typeof ev.text === 'string' && ev.text) TERM.live.text = ev.text;
   } else if (t === 'done') {
-    if (ev.message) TERM.dshBase.push(dshMessage(ev.message, pane, TERM.dshBase.length));
+    if (ev.message) {
+      TERM.dshBase.push(dshMessage(ev.message, pane, TERM.dshBase.length));
+      state.termPane.lastError = '';
+    }
     TERM.live = null;
     setBusy(false);
     syncDshMessages();   // 完成通知正文要用刚 push 进来的那条 assistant 回复
@@ -5130,11 +5178,46 @@ function handleDshEvent(ev, pane, gen) {
   paint();
 }
 
+const STREAM_RETRY_DELAYS = [1500, 3000, 6000];
+const STREAM_RETRY_MAX = 5;
+
+function dshPaneCurrent(pane, gen) {
+  return gen === TERM.gen && !!state.termPane && state.termPane.paneId === pane
+    && state.termPane.kind === 'dsh';
+}
+
+// 流异常断开后的退避重连：1.5s → 3s → 6s，最多连续 5 次。
+// 只有新事件真正到达（handleDshEvent）或手动刷新才会把计数清零。
+function scheduleDshReconnect(pane, gen) {
+  if (TERM.streamRetryTimer || TERM.streamCtrl || !dshPaneCurrent(pane, gen)) return;
+  if (TERM.streamRetryCount >= STREAM_RETRY_MAX) {
+    toast('终端流已断开，请手动刷新');
+    return;
+  }
+  const delay = STREAM_RETRY_DELAYS[Math.min(TERM.streamRetryCount, STREAM_RETRY_DELAYS.length - 1)];
+  TERM.streamRetryCount += 1;
+  TERM.streamRetryTimer = setTimeout(() => {
+    TERM.streamRetryTimer = null;
+    if (!dshPaneCurrent(pane, gen) || TERM.streamCtrl) return;
+    startDshStream(pane, gen);
+    loadDshState(pane, gen).catch(() => {});
+  }, delay);
+}
+
 function startDshStream(pane, gen) {
   if (TERM.streamCtrl) return;
   const ctrl = new AbortController();
   TERM.streamCtrl = ctrl;
-  TERM.refresh = () => { loadDshState(pane, gen).catch(() => {}); };
+  TERM.refresh = () => {
+    // 手动刷新是用户主动动作：清零退避计数并立即重开流
+    TERM.streamRetryCount = 0;
+    if (TERM.streamRetryTimer) {
+      clearTimeout(TERM.streamRetryTimer);
+      TERM.streamRetryTimer = null;
+    }
+    loadDshState(pane, gen).catch(() => {});
+    if (dshPaneCurrent(pane, gen) && !TERM.streamCtrl) startDshStream(pane, gen);
+  };
   fetch('/agents/dsh/stream?pane=' + encodeURIComponent(pane), {
     headers: headersFor(false),
     signal: ctrl.signal,
@@ -5161,13 +5244,13 @@ function startDshStream(pane, gen) {
         }
       }
     })
-    .catch((e) => {
-      if (ctrl.signal.aborted) return;
-      if (gen === TERM.gen) toast('终端流断开：' + (e.message || e));
+    .catch(() => {
+      // 网络异常或服务端提前断开：统一交给 finally 里的退避重连，不在这里刷 toast
     })
     .finally(() => {
       if (TERM.streamCtrl === ctrl) TERM.streamCtrl = null;
       if (gen === TERM.gen) loadDshState(pane, gen).catch(() => {});
+      if (!ctrl.signal.aborted) scheduleDshReconnect(pane, gen);
     });
 }
 
@@ -5376,6 +5459,7 @@ function openTerminalSession(paneId, meta = {}) {
     status: normStatus(meta.status),
     blockedTail: '',
     dshSessionId: '',
+    lastError: '',
     permissionMode,
   };
   state.messages = [];
@@ -5440,6 +5524,11 @@ function cleanupTerminalSession(clearPane = false) {
     try { TERM.streamCtrl.abort(); } catch {}
     TERM.streamCtrl = null;
   }
+  if (TERM.streamRetryTimer) {
+    clearTimeout(TERM.streamRetryTimer);
+    TERM.streamRetryTimer = null;
+  }
+  TERM.streamRetryCount = 0;
   clearInterval(TERM.poll);
   TERM.poll = null;
   clearInterval(TERM.statusPoll);
@@ -5470,6 +5559,7 @@ async function sendTerminalMessage(text) {
   const t = state.termPane;
   const msg = String(text || '').trim();
   if (!t || !msg) return false;
+  t.lastError = '';   // 发新消息即认为上一条错误已翻篇
   const pane = t.paneId;
   const gen = TERM.gen;
   const opt = {
@@ -5533,6 +5623,38 @@ async function sendTerminalMessage(text) {
     toast('发送失败：' + (e.message || e));
     return false;
   }
+}
+
+// 最后一条用户消息重发：失败后点「重试」或菜单「重新生成上一条」都走这里。
+async function retryLastTerminalMessage() {
+  if (!state.termPane) { toast('没有可重试的消息'); return false; }
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i];
+    if (!m || m.role !== 'user') continue;
+    const text = messageText(m).trim();
+    if (!text) continue;
+    return sendTerminalMessage(text);
+  }
+  toast('没有可重试的消息');
+  return false;
+}
+
+function clearTerminalError() {
+  if (!state.termPane) return;
+  state.termPane.lastError = '';
+  paint();
+}
+
+// 只清当前页面的消息展示，不关闭 bridge 里的远端终端 / DSH 进程。
+function clearTerminalMessages() {
+  if (!state.termPane) return;
+  TERM.dshBase = [];
+  TERM.live = null;
+  TERM.localSent = [];
+  state.messages = [];
+  state.termPane.lastError = '';
+  paint();
+  toast('已清空当前显示记录');
 }
 
 // 终端会话权限：本地立即生效，并同步给 bridge（下一轮 dsh 进程启动时带 --permission-mode）。
@@ -5609,7 +5731,7 @@ function refreshTerminalSession() {
   const gen = TERM.gen;
   loadDshState(pane, gen).catch(() => {});
 }
-return { cleanupTerminalSession, detectScreenApproval, isTerminalSession, openTerminalSession, refreshTerminalSession, sendTerminalKey, sendTerminalMessage, setTerminalPermission, stopTerminalSession };
+return { clearTerminalError, clearTerminalMessages, cleanupTerminalSession, detectScreenApproval, isTerminalSession, openTerminalSession, refreshTerminalSession, retryLastTerminalMessage, sendTerminalKey, sendTerminalMessage, setTerminalPermission, stopTerminalSession };
 })();
 
 // === src/features/terminal.js ===
@@ -8025,9 +8147,76 @@ const { onFrame } = __m0;
 const { state } = __m2;
 const { apiUrl } = __m6;
 
+// F7 断线静默重连：
+// - 曾经连上过（hadOpen）的流断开后先不报 closed，给 5 秒宽限；宽限内重连成功，UI 完全不动。
+// - 超过 5 秒还没连上，才回调 onState('closed')，让界面显示「重连中…」。
+// - 一旦断线态已经露出去（reportedClosed），重连成功后压 800ms 再报 open，避免边缘抖动。
+const SILENT_GRACE_MS = 5000;
+const REOPEN_FADE_MS = 800;
+
 function openStream(path, { onFrame, onState }) {
   const ac = new AbortController();
   let stopped = false, retry = 3000;
+  let hadOpen = false;          // 是否曾经连上过
+  let uiOpen = false;           // UI 当前看到的是否是 open
+  let reportedClosed = false;   // UI 当前是否已经展示断线态
+  let graceTimer = null;        // 5 秒静默宽限
+  let openTimer = null;         // 断线态淡出前的 800ms
+  let retryTimer = null;
+  let retryResolve = null;
+  let lastError = null;
+
+  const clearGrace = () => { if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; } };
+  const clearOpen = () => { if (openTimer) { clearTimeout(openTimer); openTimer = null; } };
+  const cancelSleep = () => {
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    if (retryResolve) { const r = retryResolve; retryResolve = null; r(); }
+  };
+  const sleep = (ms) => new Promise(resolve => {
+    retryResolve = resolve;
+    retryTimer = setTimeout(() => { retryTimer = null; retryResolve = null; resolve(); }, ms);
+  });
+
+  const reportClosed = (e) => {
+    if (stopped || reportedClosed) return;
+    reportedClosed = true;
+    uiOpen = false;
+    onState?.('closed', e);
+  };
+
+  // 断线后先静默：5 秒内重连成功就取消计时器；只有超时才把断线态报给 UI。
+  const armGrace = (e) => {
+    lastError = e;
+    if (reportedClosed) return;   // 断线态已经在展示，不必重复上报
+    if (graceTimer) return;
+    graceTimer = setTimeout(() => {
+      graceTimer = null;
+      if (stopped) return;
+      reportClosed(lastError);
+    }, SILENT_GRACE_MS);
+  };
+
+  const markOpen = () => {
+    clearOpen();
+    hadOpen = true;
+    if (reportedClosed) {
+      // 断线态已露出：等 800ms 再淡出到 open，避免刚好卡在边缘来回闪
+      openTimer = setTimeout(() => {
+        openTimer = null;
+        if (stopped) return;
+        reportedClosed = false;
+        uiOpen = true;
+        onState?.('open');
+      }, REOPEN_FADE_MS);
+      return;
+    }
+    // 5 秒内静默重连成功：UI 本来就是 open，不再重复回调，避免闪烁
+    if (!uiOpen) {
+      uiOpen = true;
+      onState?.('open');
+    }
+  };
+
   (async () => {
     while (!stopped) {
       try {
@@ -8040,7 +8229,8 @@ function openStream(path, { onFrame, onState }) {
           signal: ac.signal,
         });
         if (!res.ok || !res.body) throw new Error(`stream ${res.status}`);
-        onState?.('open');
+        clearGrace();
+        markOpen();
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
         let buf = '';
         while (true) {
@@ -8063,12 +8253,26 @@ function openStream(path, { onFrame, onState }) {
       } catch (e) {
         if (stopped) break;
         console.warn('[stream]', path, '→', e && (e.message || e.name || e));
-        onState?.('closed', e);
-        await new Promise(r => setTimeout(r, retry));
+        clearOpen();   // 重连又断了：取消还没执行的 open 淡出
+        if (!hadOpen) {
+          // 首次连接就失败：保持快速上报，让人知道连不上，而不是空等
+          reportClosed(e);
+        } else {
+          armGrace(e);
+        }
+        await sleep(retry);
       }
     }
   })();
-  return { close(){ stopped = true; ac.abort(); onState?.('closed'); } };
+  return { close(){
+    if (stopped) return;
+    stopped = true;
+    clearGrace();
+    clearOpen();
+    cancelSleep();
+    ac.abort();
+    onState?.('closed');
+  } };
 }
 
 // ---------------------------------------------------------------- 渲染入口
@@ -9382,13 +9586,18 @@ const { api } = __m6;
 const { state } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
+const { openSheet } = __m13;
 
 // ---------------------------------------------------------------- F13 端口预览
 // 设计稿：docs/design/F13-port-preview/flow-final.html（v3，8 帧）
 // 宿主接口：preview-bundle/README.md
-//   GET  /api/mobile/v1/preview/ports            {ok, ports:[{port,pid,process,ok,status,title?}], enumError?}
-//   POST /api/mobile/v1/preview-ticket {port}    {ok, ticket, expiresIn, path}
+//   GET  /api/mobile/v1/preview/ports             {ok, ports:[{port,pid,process,ok,status,title?}], enumError?}
+//   POST /api/mobile/v1/preview-ticket {port,writable?}  {ok, ticket, writable, expiresIn, path}
 //   GET  /api/mobile/v1/preview/<ticket>/        反代（同源 iframe，不要 sandbox）
+//
+// F14：按端口可开启「可交互」写操作（默认仍只读）。界面用 Map 记住每个端口的
+// 允许写窗口（10 分钟），票过期重发时自动带上 writable: true；离开预览不主动清，
+// 这样 10 分钟内回来还是可交互。表单提交只在当前票 writable 时直接放行。
 //
 // 三段状态机：
 //   ① 端口页：自动列表（扫描中 / 有结果 / 没结果 / 枚举失败四态分开）+ 手动兜底 + 最近用过
@@ -9416,6 +9625,7 @@ const PREP_DEADLINE_MS = 8000;      // 准备阶段总预算，超了才落「�
 const FIRST_FRAME_MS = 8000;        // 首帧预检超时
 const FRAME_LOAD_MS = 14000;        // iframe 首帧兜底（只提示，不强制失败）
 const GEST_MS = 3000;               // 「从左缘右滑关闭」提示显示时长
+const WRITABLE_TTL_MS = 600000;     // 每个端口「允许交互」记忆 10 分钟
 
 const BACK = '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>';
 const CHEV = '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
@@ -9435,6 +9645,35 @@ let gestTimer = 0;
 let prepRun = 0;             // 自增 token：异步流程发现它变了就放弃
 let historyPushed = false;   // 进预览时压了一条 history 占位
 let loadAbort = null;        // 首帧预检的 AbortController
+
+// 每端口允许写操作的过期时间（毫秒时间戳）。只存在内存里：刷新页面就回到默认只读，
+// 但同一会话内换个端口再回来，10 分钟内仍然记得。
+const writableUntil = new Map();
+
+function writableUntilOf(port) {
+  const at = Number(writableUntil.get(port)) || 0;
+  if (at <= Date.now()) {
+    if (at) writableUntil.delete(port);
+    return 0;
+  }
+  return at;
+}
+
+function isWritablePort(port) {
+  return writableUntilOf(port) > 0;
+}
+
+function markWritablePort(port) {
+  writableUntil.set(port, Date.now() + WRITABLE_TTL_MS);
+}
+
+function clearWritablePort(port) {
+  writableUntil.delete(port);
+}
+
+function ticketBody(port) {
+  return { port, writable: isWritablePort(port) };
+}
 
 const pv = () => state.preview;
 const isLive = () => state.view === 'preview' && !!state.preview;
@@ -9694,6 +9933,7 @@ function freshState(port) {
     prepStep: 1,
     prepText: '检查 Service Worker',
     ticket: '',
+    writable: false,       // 当前票是否可写（由宿主 ticket 响应决定）
     loadingPort: 0,
     frameSrc: '',
     frameLoaded: false,
@@ -9795,7 +10035,7 @@ function portsPage(p) {
     el('button', { class:'ico', type:'button', 'aria-label':'返回', html:BACK, onclick: closePreview }),
     el('div', { class:'hero-main' },
       el('h1', { text:'端口预览' }),
-      el('div', { class:'sub2', text:'电脑上的 127.0.0.1 · 只读' })));
+      el('div', { class:'sub2', text:'电脑上的 127.0.0.1 · 默认只读，可按端口开启交互' })));
   const body = el('div', { class:'pvbody' });
   const { rows, hidden, total } = portRows(p.ports, Boolean(p.showNoise));
   const hasList = rows.length > 0;
@@ -9889,7 +10129,7 @@ function portsPage(p) {
   else body.append(moreCard(p, recents));
 
   body.append(el('div', { class:'pvsafe', html:
-    '只访问本机 <b>127.0.0.1</b> · <b>只读</b>，只放行 GET/HEAD · 不改任何东西' }));
+    '只访问本机 <b>127.0.0.1</b> · 默认<b>只读</b>，可按端口开启交互 · 写操作 10 分钟内有效' }));
   page.append(hero, body);
   return page;
 }
@@ -10038,6 +10278,7 @@ async function prepare(port) {
   p.prepStep = 1;
   p.prepText = '检查 Service Worker';
   p.ticket = '';
+  p.writable = false;
   p.frameSrc = '';
   p.frameLoaded = false;
   p.loadCount = 0;
@@ -10156,7 +10397,7 @@ function publishCredentials() {
 }
 
 // ---------------------------------------------------------------- ③ 发券 + 首帧预检 + 挂 iframe
-async function loadTicketFlow(port, run, retried, quiet) {
+async function loadTicketFlow(port, run, retried, quiet, notice) {
   const p = pv();
   if (!p || !runOk(run)) return;
   if (!quiet) {
@@ -10167,11 +10408,13 @@ async function loadTicketFlow(port, run, retried, quiet) {
     render();
   }
 
-  // 发券（用现有 api()：自带 authorization + x-dsh-instance）
+  // 发券（用现有 api()：自带 authorization + x-dsh-instance）；按端口记忆决定是否要可写票。
   let ticket = '';
+  let writable = false;
   try {
-    const d = await api(TICKET_PATH, { method:'POST', body: { port } });
+    const d = await api(TICKET_PATH, { method:'POST', body: ticketBody(port) });
     ticket = d && d.ticket ? String(d.ticket) : '';
+    writable = !!(d && d.writable);
     if (!ticket) throw new Error('宿主没有返回 ticket');
   } catch (e) {
     if (!runOk(run)) return;
@@ -10181,6 +10424,7 @@ async function loadTicketFlow(port, run, retried, quiet) {
   }
   if (!runOk(run)) return;
   p.ticket = ticket;
+  p.writable = writable;
   // 走 SW scope 内的相对前缀（生产/预览环境都能被 SW 接管；见 previewFrameSrc 的注释）
   const src = previewFrameSrc(ticket);
 
@@ -10237,7 +10481,7 @@ async function loadTicketFlow(port, run, retried, quiet) {
 
   // 401 / 票类错误：首帧静默重发一次券，第二次才落失败页
   if (status === 401 || /ticket|unknown/.test(code)) {
-    if (!retried) { await loadTicketFlow(port, run, true, true); return; }
+    if (!retried) { await loadTicketFlow(port, run, true, true, notice); return; }
     failKind('ticket', port, code);
     return;
   }
@@ -10261,6 +10505,7 @@ async function loadTicketFlow(port, run, retried, quiet) {
   p.warnOn = false;
   p.diagDismissed = false;
   render();
+  if (notice) toast(notice);
 }
 
 function failTicketError(e, port) {
@@ -10384,6 +10629,7 @@ function backToPorts() {
   p.view = 'ports';
   p.error = null;
   p.ticket = '';
+  p.writable = false;
   p.frameSrc = '';
   p.loadingPort = 0;
   if (!p.ports) p.manualOpen = true;
@@ -10528,7 +10774,16 @@ function readyPage(p) {
       el('span', { html:'SW 正在给请求补实例头<br>这一跳比普通页面慢半拍' })));
 
   const ctl = el('div', { class:'pvctl' },
-    el('button', { class:'knob', type:'button', 'aria-label':'刷新预览', title:'刷新预览', html:REFRESH, onclick: reloadFrame }),
+    el('button', {
+      class: 'drbtn pvperm' + (p.writable ? ' on' : ''),
+      type: 'button',
+      'aria-pressed': p.writable ? 'true' : 'false',
+      'aria-label': p.writable ? '关闭交互模式' : '开启交互模式',
+      title: p.writable ? '当前可交互，点按切回只读' : '当前只读，点按开启交互',
+      text: p.writable ? '可交互' : '只读',
+      onclick: () => toggleWritable(p),
+    }),
+    el('button', { class:'knob', type:'button', 'aria-label':'刷新预览', title:'刷新预览', html:REFRESH, onclick: () => reloadFrame() }),
     el('button', { class:'knob bad', type:'button', 'aria-label':'关闭预览', title:'关闭预览', html:CLOSE, onclick: closePreview }));
 
   // 常驻返回钮（左上角）：子页面里也能退回去。iframe 内有历史就后退一页，
@@ -10588,12 +10843,40 @@ function safeDoc(frame) {
   try { return frame.contentDocument || null; } catch { return null; }
 }
 
-function reloadFrame() {
+function reloadFrame(notice) {
   const p = pv();
   if (!p || !p.port) return;
   const run = ++prepRun;
   p.ticketRetried = false;
-  loadTicketFlow(p.port, run, false, false);
+  loadTicketFlow(p.port, run, false, false, notice);
+}
+
+// 开启交互：先弹确认，再把该端口记 10 分钟并重新换可写票 / 刷新 iframe。
+function askWritable(p) {
+  if (!p || !portOk(p.port)) return;
+  openSheet([
+    { label: '允许交互（10 分钟）', icon: '🔓', run: () => enableWritable(p) },
+  ], `允许向本机端口 :${p.port} 提交数据（POST/PUT/PATCH/DELETE）？10 分钟内有效`);
+}
+
+function enableWritable(p) {
+  if (!p || !isLive() || pv() !== p || !portOk(p.port)) return;
+  markWritablePort(p.port);
+  reloadFrame('已开启交互，请重新提交');
+}
+
+function disableWritable(p) {
+  if (!p || !isLive() || pv() !== p || !portOk(p.port)) return;
+  clearWritablePort(p.port);
+  p.writable = false;
+  reloadFrame('已切回只读');
+}
+
+// 顶栏「只读 / 可交互」切换：开着点一下直接关，关着点一下先确认。
+function toggleWritable(p) {
+  if (!p || !portOk(p.port)) return;
+  if (p.writable) disableWritable(p);
+  else askWritable(p);
 }
 
 // 左上角常驻返回：iframe 内有历史就后退一页（子页面 → 上一页），
@@ -10687,9 +10970,10 @@ function detectProxyError(doc) {
 // 首帧 401：静默重发一次券并重挂 iframe（不落失败页）
 async function silentReissue(p) {
   try {
-    const d = await api(TICKET_PATH, { method:'POST', body: { port: p.port } });
+    const d = await api(TICKET_PATH, { method:'POST', body: ticketBody(p.port) });
     if (!p || !isLive() || !d || !d.ticket) throw new Error('宿主没有返回 ticket');
     p.ticket = String(d.ticket);
+    p.writable = !!d.writable;
     p.frameSrc = previewFrameSrc(p.ticket);
     p.frameLoaded = false;
     p.diag = [];
@@ -10756,8 +11040,13 @@ function onFrameSubmit(e) {
   if (!form || !form.tagName) return;
   const method = String(form.method || 'get').toLowerCase();
   if (method === 'get' || method === 'head') return;
+  const p = pv();
+  // 当前票已经可写：直接放行，交给 iframe 原生提交（SW / 反代负责补头与转发）。
+  if (p && p.writable) return;
   e.preventDefault();
-  toast('预览只支持只读浏览');
+  if (!p) return;
+  // 只读态：先确认，确认后换可写票刷新，再让用户重新提交（表单数据拿不回来）。
+  askWritable(p);
 }
 
 function onFrameError(e) {
@@ -11406,7 +11695,7 @@ return { renderNewSession };
 // === src/views/session.js ===
 const __m38 = (() => {
 const { render } = __m0;
-const { resetUi, state, ui, uuid } = __m2;
+const { isDesktopRunning, resetUi, state, ui, uuid } = __m2;
 const { copyText, decorateCodeCopies, el } = __m3;
 const { toast } = __m4;
 const { dayKeyOf, fmtDayLabel, fmtExactTime, fmtMsgTime, fmtTok, getDrafts, isVideoFile, isVideoName, saveDraft } = __m10;
@@ -11425,7 +11714,7 @@ const { renderSubagentBar, subagentBarItem } = __m30;
 const { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } = __m31;
 const { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } = __m28;
 const { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } = __m24;
-const { cleanupTerminalSession, isTerminalSession, refreshTerminalSession, sendTerminalMessage, setTerminalPermission, stopTerminalSession } = __m21;
+const { clearTerminalError, clearTerminalMessages, cleanupTerminalSession, isTerminalSession, refreshTerminalSession, retryLastTerminalMessage, sendTerminalMessage, setTerminalPermission, stopTerminalSession } = __m21;
 const { openTerminal } = __m22;
 const { loadMessages, refreshAll } = __m32;
 
@@ -11585,7 +11874,10 @@ function paintSession({ scroll = 'auto' } = {}) {
     }
   }
   if (ui.syncSendState) ui.syncSendState();
-  else if (ui.sendBtn) ui.sendBtn.disabled = !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
+  else if (ui.sendBtn) ui.sendBtn.disabled = !!ui.takeoverLocked || !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
+  // F6：每帧同步「电脑端运行中 → 只读 / 已接管」条子，以及输入框和发送按钮的可用态
+  ui.paintTakeover?.();
+  ui.paintTermErr?.();   // B7：终端错误条（重试 / 关闭）
   // 运行状态只保留 dock 里这一条（F1：步数 / 进度条 / 完成提示都在 paintProg 里）
   paintProg();
   syncBusyTicker();
@@ -11628,6 +11920,8 @@ function renderSession(wrap) {
   });
   const more = el('button', { class:'ico', text:'⋯', onclick: () => openSheet(termMode ? [
     { label:'刷新消息', icon:'⟳', run: () => refreshTerminalSession() },
+    { label:'重新生成上一条', icon:'↻', run: () => retryLastTerminalMessage() },
+    { label:'清空当前记录', icon:'🗑', run: () => openInfoBox('清空当前记录？', [['说明', '仅清空当前页面的消息显示，不关闭远端终端进程']], [{ label:'清空', run: () => clearTerminalMessages() }, { label:'取消', run: () => {} }]) },
     { label:'文件', icon:'📁', run: () => openFileDrawer(state.sessionCwd || '') },
     { label:'原始终端', icon:'>_', run: () => openTerminal(state.termPane.paneId, state.sessionCwd, { rawOnly:true }) },
     { label:'重新加载', icon:'↻', run: reloadApp },
@@ -11912,8 +12206,10 @@ function renderSession(wrap) {
   // 🎙 和 ↑ 常驻：空输入时 ↑ 半透明不响应，有文字/附件时 ↑ 正常；麦克风一直可见，
   // 但输入非空或设置关掉「按住说话」时按住不启动识别（静默）。
   let composerHasText = false;
+  // F6：电脑端运行且用户还没接管时，输入框只读，发送按钮也要一起锁住
+  let takeoverLocked = false;
   function syncSendDisabled() {
-    const blocked = !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
+    const blocked = takeoverLocked || !!state.sending || (state.pending || []).some(a => a.uploading) || !!queueState.editing;
     const termBusy = isTerminalSession() && state.busy;   // 终端没有排队机制，跑完再发
     sendBtn.disabled = blocked || !composerHasText || termBusy;
     sendBtn.classList.toggle('off', !composerHasText);
@@ -12102,6 +12398,7 @@ function renderSession(wrap) {
     const sid = state.sessionId;
     const sendTitle = state.sessionTitle;
     if (!sid) return;
+    if (takeoverLocked) return;   // F6：未接管时输入框只读，发送入口也一起挡住
     const sameSession = () => state.view === 'session' && state.sessionId === sid && ui.sessionId === sid;
 
     // 终端会话：不走宿主 session/send，也没有附件上传；文本交给 /agents/*
@@ -12289,6 +12586,86 @@ function renderSession(wrap) {
   // 编辑排队消息时的提示条：文本进输入框，附件留在队列里（走宿主的 edit 动作）
   const editBar = el('div', { class:'qeditbar' });
 
+  // ---- F6 接管 / 交还：电脑端正在跑时，手机端先只读，用户明确点「接管」后才能发 ----
+  // 复用 .qeditbar 的边框 / 底色 / 字号，颜色全部走 token；只在内联样式里做布局。
+  const takeoverBar = el('div', { class:'qeditbar takeoverbar' });
+  const takeoverMsgStyle = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+  let takeoverMode = '';   // '' = 隐藏；readonly = 电脑端在跑且未接管；taken = 已接管
+  const setTakeoverEditable = (editable) => {
+    if (editable) {
+      ta.setAttribute('contenteditable', 'true');
+      ta.removeAttribute('aria-readonly');
+    } else {
+      ta.setAttribute('contenteditable', 'false');
+      ta.setAttribute('aria-readonly', 'true');
+      try { ta.blur(); } catch {}
+    }
+  };
+  function paintTakeover() {
+    const sid = state.sessionId;
+    const desktopRunning = isDesktopRunning(sid);
+    const taken = !!(sid && state.takenOver.has(sid));
+    // 桌面端这一轮跑完：清掉本会话的接管标记；下次再跑时重新从只读开始
+    if (!desktopRunning && taken) state.takenOver.delete(sid);
+    const mode = !desktopRunning ? '' : (taken ? 'taken' : 'readonly');
+    takeoverLocked = mode === 'readonly';
+    if (ui && ui.sessionId === state.sessionId) ui.takeoverLocked = takeoverLocked;
+    if (mode !== takeoverMode) {
+      takeoverMode = mode;
+      if (!mode) {
+        takeoverBar.style.display = 'none';
+        takeoverBar.replaceChildren();
+        setTakeoverEditable(true);
+      } else {
+        takeoverBar.style.display = 'flex';
+        takeoverBar.replaceChildren();
+        setTakeoverEditable(mode === 'taken');
+        takeoverBar.append(
+          el('span', { style:takeoverMsgStyle, text: mode === 'readonly' ? '电脑端运行中 · 当前只读' : '已接管会话' }),
+          mode === 'readonly'
+            ? el('button', { type:'button', class:'qmini primary', text:'接管', onclick: () => {
+                if (!state.sessionId) return;
+                state.takenOver.add(state.sessionId);
+                paintTakeover();
+              } })
+            : el('button', { type:'button', class:'qmini', text:'交还', onclick: () => {
+                if (!state.sessionId) return;
+                state.takenOver.delete(state.sessionId);
+                paintTakeover();
+              } }),
+        );
+      }
+    } else {
+      // 状态没变也要兜底：只读标记、发送按钮始终跟当前模式一致
+      setTakeoverEditable(!takeoverLocked);
+    }
+    syncSendDisabled();
+  }
+
+  // ---- B7 终端错误条：复用 .qeditbar 的边框 / 底色 / 字号，文字走 --bad ----
+  const termErrBar = el('div', { class:'qeditbar' });
+  const termErrMsgStyle = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bad)';
+  let termErrShown = '';
+  function paintTermErr() {
+    const err = isTerminalSession() && state.termPane ? String(state.termPane.lastError || '') : '';
+    if (!err) {
+      if (termErrShown) {
+        termErrShown = '';
+        termErrBar.style.display = 'none';
+        termErrBar.replaceChildren();
+      }
+      return;
+    }
+    if (err === termErrShown) return;
+    termErrShown = err;
+    termErrBar.style.display = 'flex';
+    termErrBar.replaceChildren(
+      el('span', { style:termErrMsgStyle, title:err, text:'终端错误：' + err }),
+      el('button', { type:'button', class:'qmini', text:'重试', onclick: () => retryLastTerminalMessage() }),
+      el('button', { type:'button', class:'qmini', text:'×', title:'关闭', onclick: () => clearTerminalError() }),
+    );
+  }
+
   // 会话权限：读 projections.permissions，切换走宿主 /permission 命令（不发给模型）
   const permMeta = (name) => {
     const map = {
@@ -12428,6 +12805,8 @@ function renderSession(wrap) {
     editBar,
     voiceBar,
     strip,
+    takeoverBar,
+    termErrBar,
     el('div', { class:'composer' }, ta,
       el('div', { class:'crow' },
         plusBtn,
@@ -12470,7 +12849,11 @@ function renderSession(wrap) {
   resetUi({ sessionId: state.sessionId, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
-    qDock, editBar, jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+    qDock, editBar, takeoverBar, paintTakeover, takeoverLocked,
+    paintTermErr,
+    jump, updateJump, loadStats: loadSessionStats, paintMeta, paintPerm, keys: [], nodes: [], cardsKey: '', prevCount: undefined, atBottom: true, progSig: '' });
+  paintTakeover();
+  paintTermErr();
   if (isAcpSession(state.sessionId) || isTerminalSession()) paintMeta();
 
   // 首次绘制必须等 wrap 挂进 #root 之后：render() 在 renderSession 返回后才 append，
@@ -13761,20 +14144,60 @@ async function renderSubPage(wrap) {
 // 设置首页要显示真实状态（推送开没开、配了几台设备），但 render() 是同步的：
 // 先把事实缓存起来异步取一次，拿到后只重绘一次设置页（避免每次进都闪）。
 
+// F9：过程播报开关。旧宿主没有这个接口时会回 404 / 非 JSON，当成「暂不支持」，
+// 不弹错，也不影响设置页其他项。
 let settingsFacts = null;
+
+function narrationUnsupported(e) {
+  const code = String((e && e.code) != null ? e.code : '');
+  const status = Number(e && e.status) || 0;
+  return status === 404 || code === '404' || code === 'not-found' || code === 'not-json';
+}
 
 function loadSettingsFacts() {
   if (settingsFacts) return;
-  settingsFacts = { push: '', devices: null };
+  settingsFacts = { push:'', devices:null, narration:false, narrationSupported:true, narrationReady:false, narrationBusy:false };
   Promise.all([
     pushStatus().catch(() => 'off'),
     api('/api/mobile/v1/paired-devices')
       .then(r => (r.devices || r.items || []).length)
       .catch(() => null),
-  ]).then(([push, devices]) => {
-    settingsFacts = { push, devices };
+    api('/api/mobile/v1/narration')
+      .then(r => ({ enabled: !!(r && r.enabled), unsupported: false }))
+      .catch(e => ({ enabled: false, unsupported: narrationUnsupported(e) })),
+  ]).then(([push, devices, narration]) => {
+    settingsFacts = {
+      push, devices,
+      narration: !!(narration && narration.enabled),
+      narrationSupported: !(narration && narration.unsupported),
+      narrationReady: true,
+      narrationBusy: false,
+    };
     if (state.view === 'settings') render();
   });
+}
+
+// 切换过程播报：先乐观翻转，POST 失败再回滚并提示。
+async function toggleNarration() {
+  const facts = settingsFacts;
+  if (!facts) return;
+  if (!facts.narrationReady) { toast('正在读取过程播报设置'); return; }
+  if (!facts.narrationSupported) { toast('当前宿主暂不支持过程播报'); return; }
+  if (facts.narrationBusy) return;
+  const next = !facts.narration;
+  facts.narration = next;
+  facts.narrationBusy = true;
+  if (state.view === 'settings') render();
+  try {
+    await api('/api/mobile/v1/narration', { method:'POST', body: { enabled: next } });
+    facts.narrationBusy = false;
+    toast(next ? '已开启过程播报' : '已关闭过程播报');
+  } catch (e) {
+    facts.narration = !next;
+    facts.narrationBusy = false;
+    toast('过程播报设置失败：' + (e.message || e));
+  }
+  if (state.view === 'settings') render();
 }
 
 
@@ -13787,7 +14210,7 @@ function renderSettings(wrap) {
         el('div', { class:'acts' }, connPill())),
       sub)));
   loadSettingsFacts();
-  const facts = settingsFacts || { push:'', devices:null };
+  const facts = settingsFacts || { push:'', devices:null, narration:false, narrationSupported:true, narrationReady:false, narrationBusy:false };
   const skin = (() => { try { const v = localStorage.getItem('dsh.skin'); return v === 'carbon' ? '碳黑' : v === 'auto' ? '跟随系统' : '纸面'; } catch { return '纸面'; } })();
   const theme = (() => { try { const t = localStorage.getItem('dsh.theme'); return t === 'light' ? '浅色' : t === 'dark' ? '深色' : '跟随系统'; } catch { return '跟随系统'; } })();
   const chevSvg = '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
@@ -13824,6 +14247,12 @@ function renderSettings(wrap) {
       setAlwaysDone(!alwaysDone()); pushHeartbeat(); render();
     }),
     row('推送诊断', '订阅端点、最近投递', '', () => { state.view = 'sub'; state.subPage = 'pushdiag'; render(); }),
+  ]));
+  main.append(el('div', { class:'slabel', text:'对话' }), card([
+    sw('过程播报',
+      '长任务中途让模型说明进展（会写入历史并消耗少量 token，默认关闭）'
+        + (facts.narrationSupported ? '' : ' · 当前宿主暂不支持'),
+      facts.narration === true, toggleNarration),
   ]));
   main.append(el('div', { class:'slabel', text:'自动化' }), card([
     row('定时任务', '每天 / 工作日 / 每周 / 仅一次', '', openSchedule),

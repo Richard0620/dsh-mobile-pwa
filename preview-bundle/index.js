@@ -19,8 +19,8 @@
  *
  * | 路由 | kind | 方法 | 说明 |
  * |---|---|---|---|
- * | `/api/mobile/v1/preview-ticket` | exact | POST | 发 ticket；body `{port}` |
- * | `/api/mobile/v1/preview` | prefix | GET/HEAD | 反代；`/preview/<ticket>/<path...>` |
+ * | `/api/mobile/v1/preview-ticket` | exact | POST | 发 ticket；body `{port, writable?}` |
+ * | `/api/mobile/v1/preview` | prefix | GET/HEAD/OPTIONS（可写票再加 POST/PUT/PATCH/DELETE） | 反代；`/preview/<ticket>/<path...>` |
  * | `/api/mobile/v1/preview/health` | （前缀内） | GET/HEAD | 自检，不要 ticket |
  * | `/api/mobile/v1/preview/ports` | （前缀内） | GET/HEAD | 枚举本机在监听、能 HTTP 打开的端口 |
  *
@@ -55,15 +55,18 @@
  * 到期或超次即作废**。`N=500` 是「一个页面约几十个资源 + 重试」的余量；60s 之后即使
  * 预算没用完也失效，避免一张票长期挂着。超过预算后该 ticket 立即从表里删掉，再用回 401。
  *
- * 这也意味着 ticket 不是「一次授权」而是「60s 的只读窗口」——所以下面的安全边界
- * （端口黑名单 + 只 GET/HEAD + 只拨环回 + 60s）必须同时成立。
+ * 这也意味着 ticket 不是「一次授权」而是「60s 的只读/可写窗口」——所以下面的安全边界
+ * （端口黑名单 + 方法白名单 + 只拨环回 + 60s）必须同时成立。F14 起，发 ticket 时显式带
+ * `writable: true` 才会放行写方法；默认仍是只读。可写票额外透传请求体（10MiB 上限）与
+ * cookie 等业务头，并把 Set-Cookie / 3xx Location 关进当前 ticket 前缀。
  *
  * ## 安全边界（刻意比原生预览更严）
  *
  * - 目标主机固定 `127.0.0.1` / `::1`（双栈依次试，macOS 上 Vite 只监听 `::1`），不接受
  *   客户端指定 host；URL 里也没有 port 段，端口只从 ticket 记录里取（这就是「端口一致」：
  *   客户端没有任何地方能改端口）。
- * - 只转发 `GET`/`HEAD`，其它方法 `405`。
+ * - 只读 ticket 只转发 `GET`/`HEAD`/`OPTIONS`，其它方法 `405`；可写 ticket 额外放行
+ *   `POST`/`PUT`/`PATCH`/`DELETE`（F14）。
  * - 端口黑名单：常见管理端口 + 中转/push/Caddy/agents 端口 + **`ctx.webServer.port`
  *   本身**（DSH 的 web 端口，按身份动态取，和 `dsh-mobile-plugin` 的 protectedPorts 同一条理由）。
  * - 发 ticket 默认要求设备凭据（`requireCredential: true`）：拿客户端带来的
@@ -85,12 +88,13 @@
  * - 请求侧剥掉 `accept-encoding`：让上游一定回明文，注入不会踩 gzip。若上游仍然自行
  *   压缩（无视 accept-encoding），能解的（gzip/deflate/br）先解再注入；解不开的就把
  *   `content-encoding` 原样留着转发——绝不做「剥掉头却转发压缩字节」这种会把页面弄花的事。
- * - `set-cookie` 里 `Path=/` 改写成本前缀（防御性：dev server 万一下发 cookie，不会污染整站）。
+ * - `set-cookie` 统一去掉 `Domain`、把 `Path` 改写成当前 ticket 前缀；没有 `Path` 就补上。
+ * - 3xx 的 `Location`：根绝对路径与本机环回绝对地址改写回 ticket 前缀，外部域名原样保留。
  * - 上游 4xx/5xx 状态码原样透传。
  *
  * ## 已知边界（P1 不做）
  *
- * - 不转发写请求（Vite 的 HMR/WS 不保证）。
+ * - 不转发 WebSocket / HMR 升级请求（Vite 的 HMR/WS 不保证）。
  * - 只对**相对路径**有效：`<script src="/app.js">` 这种根绝对路径会打到站点根（Caddy）。
  *   `<base href="./">` 是相对 base，嵌套子目录页面里的相对资源能正确解析（不再固定指 ticket 根）。
  * - 不做端口白名单，不做域名/私网目标。
@@ -120,6 +124,15 @@ const TICKET_PATH = `${PREFIX}-ticket`
 const HEALTH_PATH = `${PREFIX}/health`
 const PORTS_PATH = `${PREFIX}/ports`
 
+/** 只读 ticket 放行的方法（OPTIONS 也放行，方便上游自己处理预检）。 */
+const READONLY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+/** 可写 ticket 放行的方法（F14：按端口开启交互后才会发这种票）。 */
+const WRITABLE_METHODS = new Set([...READONLY_METHODS, 'POST', 'PUT', 'PATCH', 'DELETE'])
+const READONLY_ALLOW = 'GET, HEAD, OPTIONS'
+const WRITABLE_ALLOW = 'GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE'
+/** 需要改写的 3xx 状态码。 */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
 const DEFAULTS = {
   /** 发 ticket 前是否要求设备凭据（见文件头「安全边界」）。 */
   requireCredential: true,
@@ -131,6 +144,8 @@ const DEFAULTS = {
   upstreamTimeoutMs: 30_000,
   /** 需要注入 <base> 的 HTML 最多缓冲多少字节，超过就原样流式回写。 */
   maxHtmlBytes: 2 * 1024 * 1024,
+  /** 可写 ticket 转发请求体的大小上限（超过回 413）。 */
+  maxBodyBytes: 10 * 1024 * 1024,
   /** 允许的最小端口。默认 1（任务口径 1–65535）；想按 REPORT 收紧到 1024 就改这里。 */
   minPort: 1,
   /** 同时存在的 ticket 上限（防刷；超出时先清过期、再丢最老的）。 */
@@ -427,14 +442,19 @@ function parsePreviewPath(pathname) {
   return { ticket, upstreamPath }
 }
 
-/** 请求侧要转发的头：剥逐跳、宿主头、cookie、accept-encoding，加 x-forwarded-*。 */
-function requestHeadersFor(req, ticket) {
+/**
+ * 请求侧要转发的头：剥逐跳、宿主头、authorization、accept-encoding，加 x-forwarded-*。
+ * 只读请求保持原有边界（不带 cookie）；可写 ticket 才把 cookie 等业务头透传给上游，
+ * 否则 dev server 上的登录态/表单 CSRF 拿不到。
+ */
+function requestHeadersFor(req, ticket, { forwardCookie = false } = {}) {
   const headers = {}
   for (const [rawName, value] of Object.entries(req.headers)) {
     const name = rawName.toLowerCase()
     if (value === undefined) continue
     if (HOP_BY_HOP.has(name)) continue
-    if (name === 'host' || name === 'cookie' || name === 'accept-encoding') continue
+    if (name === 'host' || name === 'authorization' || name === 'accept-encoding') continue
+    if (name === 'cookie' && !forwardCookie) continue
     if (name.startsWith('x-dsh-') || name.startsWith('x-forwarded-')) continue
     headers[name] = value
   }
@@ -444,11 +464,59 @@ function requestHeadersFor(req, ticket) {
 }
 
 /**
- * 响应侧要回给浏览器的头：剥逐跳/框架限制/二次压缩，改写 set-cookie 的 Path。
- * @param raw 上游响应头
- * @param base 本前缀（cookie Path 用）
+ * 把上游 Set-Cookie 关进当前 ticket 的路径里：
+ * - 去掉 Domain=...（否则 dev server 的 cookie 会串到别的端口/票）；
+ * - Path=... 一律改写成 `<base>/`；原本没有 Path 就补一条。
  */
-function responseHeadersFor(raw, base) {
+function rewriteSetCookie(line, cookiePath) {
+  const parts = String(line).split(';').map((part) => part.trim()).filter(Boolean)
+  if (parts.length === 0) return String(line)
+  const out = [parts[0]]
+  let hasPath = false
+  for (const attr of parts.slice(1)) {
+    if (/^domain\s*=/i.test(attr)) continue
+    if (/^path\s*=/i.test(attr)) {
+      if (!hasPath) {
+        out.push(`Path=${cookiePath}`)
+        hasPath = true
+      }
+      continue
+    }
+    out.push(attr)
+  }
+  if (!hasPath) out.push(`Path=${cookiePath}`)
+  return out.join('; ')
+}
+
+/**
+ * 3xx Location 改写（只改写「会回到预览代理」的两类地址）：
+ * - 根绝对路径 `/x`（非 `//`）→ `${base}/x`；
+ * - `http://127.0.0.1:<port>/...` / `http://localhost:<port>/...` → `${base}<path+query>`；
+ * 外部域名保持原样。
+ */
+function rewriteLocation(location, base, port) {
+  const raw = String(location || '')
+  if (!raw) return raw
+  if (raw.startsWith('/') && !raw.startsWith('//')) return `${base}${raw}`
+  let url = null
+  try {
+    url = new URL(raw)
+  } catch {
+    return raw
+  }
+  if (url.protocol !== 'http:') return raw
+  const loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost'
+  if (!loopback || Number(url.port) !== Number(port)) return raw
+  return `${base}${url.pathname}${url.search}${url.hash}`
+}
+
+/**
+ * 响应侧要回给浏览器的头：剥逐跳/框架限制/二次压缩，改写 set-cookie 的 Path 与 3xx Location。
+ * @param raw 上游响应头
+ * @param base 本前缀 `/api/mobile/v1/preview/<ticket>`（不带尾斜杠）
+ * @param meta 当前票的状态码与端口（Location 改写用）
+ */
+function responseHeadersFor(raw, base, { status = 0, port = 0 } = {}) {
   const headers = {}
   for (const [rawName, value] of Object.entries(raw)) {
     if (value === undefined) continue
@@ -458,10 +526,16 @@ function responseHeadersFor(raw, base) {
     if (name === 'content-security-policy' || name === 'content-security-policy-report-only') continue
     headers[name] = value
   }
+  const cookiePath = base.endsWith('/') ? base : `${base}/`
   if (headers['set-cookie']) {
     const list = Array.isArray(headers['set-cookie']) ? headers['set-cookie'] : [headers['set-cookie']]
-    // dev server 一般不发 cookie；发了也只让它落在预览前缀上，不污染整站。
-    headers['set-cookie'] = list.map((line) => String(line).replace(/;\s*Path=\/(?=;|$)/i, `; Path=${base}/`))
+    // 不同端口/票的 cookie 天然隔离：Path 固定在当前 ticket 前缀上，并去掉 Domain。
+    headers['set-cookie'] = list.map((line) => rewriteSetCookie(line, cookiePath))
+  }
+  if (REDIRECT_STATUSES.has(Number(status)) && headers.location) {
+    headers.location = Array.isArray(headers.location)
+      ? headers.location.map((value) => rewriteLocation(value, base, port))
+      : rewriteLocation(headers.location, base, port)
   }
   headers['x-preview-proxy'] = 'dsh-mobile-port-preview'
   return headers
@@ -471,7 +545,7 @@ function responseHeadersFor(raw, base) {
 
 /**
  * 一条 ticket 记录。
- * @typedef {{ port: number, expiresAt: number, remaining: number }} TicketRecord
+ * @typedef {{ port: number, writable: boolean, expiresAt: number, remaining: number }} TicketRecord
  */
 
 /**
@@ -536,8 +610,8 @@ function createGateway(ctx, config = {}) {
     }
   }
 
-  /** 发一张 ticket：绑端口、60s、可复用 N 次（见文件头）。 */
-  function issueTicket(port) {
+  /** 发一张 ticket：绑端口、60s、可复用 N 次（见文件头）；writable 决定是否放行写方法。 */
+  function issueTicket(port, writable) {
     pruneTickets()
     while (tickets.size >= options.maxTickets) {
       // 表已满：先清过期，再丢最老的（Map 迭代顺序 = 插入顺序）。
@@ -547,8 +621,9 @@ function createGateway(ctx, config = {}) {
     }
     const ticket = randomUUID()
     const expiresAt = Date.now() + options.ticketTtlMs
-    tickets.set(ticket, { port, expiresAt, remaining: options.ticketReuseLimit })
-    return { ticket, expiresAt }
+    const record = { port, writable: !!writable, expiresAt, remaining: options.ticketReuseLimit }
+    tickets.set(ticket, record)
+    return { ticket, expiresAt, writable: record.writable }
   }
 
   /**
@@ -1015,6 +1090,51 @@ function createGateway(ctx, config = {}) {
     })
   }
 
+  /**
+   * 可写 ticket 的请求体：整包缓冲到 maxBodyBytes（默认 10MiB），超限回 413。
+   * 超限后继续把剩余字节读掉（丢弃），避免把客户端连接卡在上传半路。
+   */
+  function readRequestBody(req, limit = options.maxBodyBytes) {
+    return new Promise((resolve, reject) => {
+      const chunks = []
+      let size = 0
+      let settled = false
+      const cleanup = () => {
+        req.off('data', onData)
+        req.off('end', onEnd)
+        req.off('error', onError)
+      }
+      function onData(chunk) {
+        if (settled) return
+        size += chunk.length
+        if (size > limit) {
+          settled = true
+          reject(Object.assign(
+            new Error(`请求体超过 ${Math.round(limit / 1024 / 1024)} MiB 上限`),
+            { code: 'body-too-large', status: 413 },
+          ))
+          return
+        }
+        chunks.push(chunk)
+      }
+      function onEnd() {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(Buffer.concat(chunks))
+      }
+      function onError(error) {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      }
+      req.on('data', onData)
+      req.on('end', onEnd)
+      req.on('error', onError)
+    })
+  }
+
   /* ------------------------------------------------------------ 发 ticket */
 
   async function handleTicket(req, res) {
@@ -1045,13 +1165,16 @@ function createGateway(ctx, config = {}) {
       return
     }
 
-    const { ticket, expiresAt } = issueTicket(verdict.port)
-    log('info', '[%s] ticket %s → 127.0.0.1:%d（%ds / %d 次）',
-      name, ticket.slice(0, 8), verdict.port, Math.round(options.ticketTtlMs / 1000), options.ticketReuseLimit)
+    const writable = !!(body && body.writable)
+    const { ticket, expiresAt, writable: grantedWritable } = issueTicket(verdict.port, writable)
+    log('info', '[%s] ticket %s → 127.0.0.1:%d（%ds / %d 次 / %s）',
+      name, ticket.slice(0, 8), verdict.port, Math.round(options.ticketTtlMs / 1000), options.ticketReuseLimit,
+      grantedWritable ? '可写' : '只读')
     sendJson(res, 200, {
       ok: true,
       ticket,
       port: verdict.port,
+      writable: grantedWritable,
       expiresAt,
       expiresIn: Math.max(1, Math.round((expiresAt - Date.now()) / 1000)),
       path: `${PREFIX}/${ticket}/`,
@@ -1071,6 +1194,11 @@ function createGateway(ctx, config = {}) {
       requireCredential: Boolean(options.requireCredential),
       upstreamTimeoutMs: options.upstreamTimeoutMs,
       maxHtmlBytes: options.maxHtmlBytes,
+      maxBodyBytes: options.maxBodyBytes,
+      methods: {
+        readonly: [...READONLY_METHODS],
+        writable: [...WRITABLE_METHODS],
+      },
       minPort: options.minPort,
       activeTickets: tickets.size,
       dshWebPort: ownWebPort(),
@@ -1105,8 +1233,14 @@ function createGateway(ctx, config = {}) {
       `电脑上这个端口没有服务（${error.message || '连接失败'}）。回到电脑上确认服务还在跑，端口没写错。`)
   }
 
-  function forward(req, res, record, ticket, upstreamPath) {
-    const headers = requestHeadersFor(req, ticket)
+  function forward(req, res, record, ticket, upstreamPath, body) {
+    const headers = requestHeadersFor(req, ticket, { forwardCookie: record.writable })
+    if (body !== null) headers['content-length'] = String(body.length)
+    else if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
+      // 可写 ticket 的空提交也明确告诉上游 body 长度为 0，别让它等一个不存在的包体。
+      headers['content-length'] = '0'
+    }
+    const base = `${PREFIX}/${ticket}`
     const targets = ['127.0.0.1', '::1']
     const search = new URL(req.url || '/', 'http://preview.invalid').search
     const path = upstreamPath + search
@@ -1126,7 +1260,10 @@ function createGateway(ctx, config = {}) {
       }
       responseStarted = true
       const status = upstreamRes.statusCode || 502
-      const outHeaders = responseHeadersFor(upstreamRes.headers, `${PREFIX}/${ticket}`)
+      const outHeaders = responseHeadersFor(upstreamRes.headers, base, {
+        status,
+        port: record.port,
+      })
       const contentEncoding = String(outHeaders['content-encoding'] || '').toLowerCase().trim()
       const html = isHtmlType(outHeaders['content-type'])
       const decoder = decoderFor(contentEncoding)
@@ -1246,18 +1383,13 @@ function createGateway(ctx, config = {}) {
         }
         failUpstream(req, res, error)
       })
-      upstreamReq.end()
+      upstreamReq.end(body === null ? undefined : body)
     }
 
     attempt(0)
   }
 
   async function handlePreview(req, res) {
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      sendPreviewPage(res, 405, 'method-not-allowed', '预览只转发 GET/HEAD（P1 不转发写请求）。', { allow: 'GET, HEAD' })
-      return
-    }
-
     const target = new URL(req.url || '/', 'http://preview.invalid')
     if (target.pathname === PORTS_PATH) {
       // 端口枚举和发券同级：同一份凭据校验，失败 fail closed。
@@ -1265,6 +1397,13 @@ function createGateway(ctx, config = {}) {
       return
     }
     if (target.pathname === HEALTH_PATH) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        sendJson(res, 405, {
+          ok: false,
+          error: { code: 'method-not-allowed', message: '健康检查只接受 GET' },
+        }, { allow: 'GET, HEAD' })
+        return
+      }
       sendJson(res, 200, healthPayload(), {}, req.method === 'HEAD')
       return
     }
@@ -1272,6 +1411,21 @@ function createGateway(ctx, config = {}) {
     const parsed = parsePreviewPath(target.pathname)
     if (parsed === null) {
       sendPreviewPage(res, 400, 'bad-preview-path', '预览地址形状不对，应该是 /api/mobile/v1/preview/<ticket>/<path>。')
+      return
+    }
+
+    // 先按票的 writable 标记做方法闸门（不消耗 ticket）：只读票的写方法保持原来的 405。
+    const peeked = tickets.get(parsed.ticket)
+    const ticketWritable = !!(peeked && peeked.writable)
+    const allowed = ticketWritable ? WRITABLE_METHODS : READONLY_METHODS
+    if (!allowed.has(req.method)) {
+      // 不接受的方法不读 body，但要把已到的字节排空，避免连接卡在上传半路。
+      req.resume()
+      sendPreviewPage(res, 405, 'method-not-allowed',
+        ticketWritable
+          ? `这个预览只放行 ${WRITABLE_ALLOW}。`
+          : '只读预览只放行 GET/HEAD/OPTIONS；要提交表单，先在预览顶栏点「只读」开启交互。',
+        { allow: ticketWritable ? WRITABLE_ALLOW : READONLY_ALLOW })
       return
     }
 
@@ -1283,7 +1437,27 @@ function createGateway(ctx, config = {}) {
     }
 
     const record = verdict.record
-    forward(req, res, record, parsed.ticket, parsed.upstreamPath)
+    // 只有可写 ticket 才读请求体；只读请求保持原来的流式转发（GET/HEAD 不缓冲）。
+    let body = null
+    const contentLength = Number(req.headers['content-length'])
+    const hasBody = Boolean(req.headers['transfer-encoding']) || (Number.isFinite(contentLength) && contentLength > 0)
+    if (record.writable && hasBody) {
+      try {
+        body = await readRequestBody(req)
+      } catch (error) {
+        if (res.headersSent || res.destroyed || res.writableEnded) return
+        const tooLarge = error && error.code === 'body-too-large'
+        sendPreviewPage(res, tooLarge ? 413 : 400, tooLarge ? 'body-too-large' : 'bad-body',
+          tooLarge
+            ? `请求体超过 ${Math.round(options.maxBodyBytes / 1024 / 1024)} MiB 上限，预览代理没有把它转给上游。`
+            : `读取请求体失败：${error && (error.message || error)}`,
+          { connection: 'close' })
+        return
+      }
+      if (res.headersSent || res.destroyed || res.writableEnded) return
+    }
+
+    forward(req, res, record, parsed.ticket, parsed.upstreamPath, body)
   }
 
   return {

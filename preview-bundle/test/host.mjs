@@ -186,8 +186,47 @@ async function startUpstream() {
       }, 400)
       return
     }
+    if (pathname === '/echo-body') {
+      const chunks = []
+      req.on('data', (chunk) => chunks.push(chunk))
+      req.on('end', () => {
+        const payload = JSON.stringify({
+          url: req.url,
+          method: req.method,
+          headers: req.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) })
+        res.end(payload)
+      })
+      return
+    }
+    if (pathname === '/cookies') {
+      res.writeHead(200, {
+        'content-type': 'text/plain',
+        'set-cookie': [
+          'sid=abc; Domain=127.0.0.1; Path=/; HttpOnly',
+          'theme=dark; Domain=localhost; Max-Age=60',
+        ],
+      })
+      res.end('cookies')
+      return
+    }
     if (pathname === '/redirect') {
-      res.writeHead(302, { location: '/login' })
+      // F14：根绝对路径必须改写回 ticket 前缀。
+      res.writeHead(302, { location: '/dashboard' })
+      res.end()
+      return
+    }
+    if (pathname === '/redirect-loopback') {
+      // F14：上游自己拼了环回绝对地址，也要改写回 ticket 前缀。
+      res.writeHead(302, { location: `http://127.0.0.1:${req.socket.localPort}/ok?x=1` })
+      res.end()
+      return
+    }
+    if (pathname === '/redirect-external') {
+      // 外部域名保持原样。
+      res.writeHead(302, { location: 'https://example.com/help' })
       res.end()
       return
     }
@@ -299,11 +338,12 @@ async function bootGateway(upstreamPort, config = {}) {
   return { host, gateway, warnings }
 }
 
-async function issueTicket(host, port, { token = 'good-token' } = {}) {
+async function issueTicket(host, port, { token = 'good-token', writable } = {}) {
+  const body = writable === undefined ? { port } : { port, writable }
   const res = await request(`${host.base}/api/mobile/v1/preview-ticket`, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ port }),
+    body: JSON.stringify(body),
   })
   return res
 }
@@ -487,15 +527,15 @@ check('路径/查询串原样给上游；剥 cookie、x-dsh-*、accept-encoding�
 })
 
 const redirect = await request(previewUrl(A.host, ticket, '/redirect'))
-check('302 状态与 Location 原样透传', () => {
+check('302 状态保留，根绝对 Location 改写到 ticket 前缀', () => {
   assert.equal(redirect.status, 302)
-  assert.equal(redirect.headers.location, '/login')
+  assert.equal(redirect.headers.location, `/api/mobile/v1/preview/${ticket}/dashboard`)
 })
 
 const method405 = await request(previewUrl(A.host, ticket, '/'), { method: 'POST' })
-check('POST 到反代 → 405 + Allow: GET, HEAD', () => {
+check('只读 ticket 的 POST → 405 + Allow: GET, HEAD, OPTIONS', () => {
   assert.equal(method405.status, 405)
-  assert.equal(method405.headers.allow, 'GET, HEAD')
+  assert.equal(method405.headers.allow, 'GET, HEAD, OPTIONS')
   assert.equal(method405.headers['x-preview-error'], 'method-not-allowed')
 })
 
@@ -553,6 +593,116 @@ check('端口没人监听 → 502 upstream-refused（HTML 错误页）', () => {
   assert.equal(refused.status, 502)
   assert.equal(refused.headers['x-preview-error'], 'upstream-refused')
   assert.match(text(refused), /127\.0\.0\.1/)
+})
+
+/* ── 场景 A2：F14 可写 ticket（方法 / 请求体 / Set-Cookie / Location） ── */
+console.log('\n# A2. F14 可写 ticket')
+
+const readonlyTicketRes = json(await issueTicket(A.host, upPort))
+check('发 ticket 默认 writable:false', () => {
+  assert.equal(readonlyTicketRes.writable, false)
+})
+const readonlyPost = await request(previewUrl(A.host, readonlyTicketRes.ticket, '/echo-body'), {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ nope: true }),
+})
+check('默认只读 ticket 的 POST 仍 → 405', () => {
+  assert.equal(readonlyPost.status, 405)
+  assert.equal(readonlyPost.headers['x-preview-error'], 'method-not-allowed')
+  assert.equal(readonlyPost.headers.allow, 'GET, HEAD, OPTIONS')
+})
+
+const writableRes = await issueTicket(A.host, upPort, { writable: true })
+const writableBody = json(writableRes)
+check('writable:true 的 ticket 响应回 writable:true', () => {
+  assert.equal(writableRes.status, 200)
+  assert.equal(writableBody.writable, true)
+  assert.equal(writableBody.port, upPort)
+})
+const writableTicket = writableBody.ticket
+
+const postJsonRes = await request(previewUrl(A.host, writableTicket, '/echo-body'), {
+  method: 'POST',
+  headers: {
+    'content-type': 'application/json',
+    'x-requested-with': 'XMLHttpRequest',
+    'x-csrf-token': 'csrf-1',
+    cookie: 'sid=ticket-cookie',
+    authorization: 'Bearer should-not-forward',
+    'x-dsh-instance': 'should-not-forward',
+  },
+  body: JSON.stringify({ hello: 'world' }),
+})
+check('可写 ticket POST JSON：body 与 cookie/业务头透传给上游', () => {
+  assert.equal(postJsonRes.status, 200)
+  const payload = json(postJsonRes)
+  assert.equal(payload.method, 'POST')
+  assert.equal(payload.body, '{"hello":"world"}')
+  assert.equal(payload.headers['content-type'], 'application/json')
+  assert.equal(payload.headers['x-requested-with'], 'XMLHttpRequest')
+  assert.equal(payload.headers['x-csrf-token'], 'csrf-1')
+  assert.equal(payload.headers.cookie, 'sid=ticket-cookie')
+  assert.equal(payload.headers.authorization, undefined, 'authorization 仍必须过滤')
+  assert.equal(payload.headers['x-dsh-instance'], undefined, 'x-dsh-* 仍必须过滤')
+})
+
+const postFormRes = await request(previewUrl(A.host, writableTicket, '/echo-body'), {
+  method: 'POST',
+  headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  body: 'a=1&b=2',
+})
+check('可写 ticket POST form body 原样转发', () => {
+  assert.equal(postFormRes.status, 200)
+  const payload = json(postFormRes)
+  assert.equal(payload.method, 'POST')
+  assert.equal(payload.body, 'a=1&b=2')
+  assert.equal(payload.headers['content-type'], 'application/x-www-form-urlencoded')
+})
+
+const putRes = await request(previewUrl(A.host, writableTicket, '/echo-body'), {
+  method: 'PUT',
+  headers: { 'content-type': 'text/plain' },
+  body: 'put-payload',
+})
+check('可写 ticket PUT 正常转发', () => {
+  assert.equal(putRes.status, 200)
+  const payload = json(putRes)
+  assert.equal(payload.method, 'PUT')
+  assert.equal(payload.body, 'put-payload')
+})
+
+const delRes = await request(previewUrl(A.host, writableTicket, '/echo-body'), { method: 'DELETE' })
+check('可写 ticket DELETE 正常转发', () => {
+  assert.equal(delRes.status, 200)
+  assert.equal(json(delRes).method, 'DELETE')
+})
+
+const cookieRes = await request(previewUrl(A.host, writableTicket, '/cookies'))
+const setCookies = [].concat(cookieRes.headers['set-cookie'] || [])
+check('Set-Cookie 移除 Domain，Path 改写到当前 ticket 前缀（原本没有 Path 也补上）', () => {
+  assert.equal(cookieRes.status, 200)
+  assert.equal(setCookies.length, 2)
+  const expected = `Path=/api/mobile/v1/preview/${writableTicket}/`
+  for (const cookie of setCookies) {
+    assert.ok(!/;\s*Domain=/i.test(cookie), `不应保留 Domain：${cookie}`)
+    assert.ok(cookie.includes(expected), `Path 应改写到 ticket：${cookie}`)
+  }
+  assert.match(setCookies[0], /^sid=abc;/)
+  assert.match(setCookies[1], /^theme=dark;/)
+  assert.ok(setCookies[1].includes('Max-Age=60'))
+})
+
+const loopbackRedirect = await request(previewUrl(A.host, writableTicket, '/redirect-loopback'))
+check('302 环回绝对 Location 改写到 ticket 前缀（保留 path+query）', () => {
+  assert.equal(loopbackRedirect.status, 302)
+  assert.equal(loopbackRedirect.headers.location, `/api/mobile/v1/preview/${writableTicket}/ok?x=1`)
+})
+
+const externalRedirect = await request(previewUrl(A.host, writableTicket, '/redirect-external'))
+check('外部域名 Location 保持原样', () => {
+  assert.equal(externalRedirect.status, 302)
+  assert.equal(externalRedirect.headers.location, 'https://example.com/help')
 })
 
 /* ── 场景 B：复用次数用尽 ─────────────────────────────────────────── */

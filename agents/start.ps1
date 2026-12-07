@@ -36,7 +36,7 @@ if (-not $listen) {
 }
 
 $running = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { $_.CommandLine -like '*tunnel.ps1*' }
+  Where-Object { $_.CommandLine -like '*agents\tunnel.ps1*' }
 if (-not $running) {
   Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tunnel -WindowStyle Hidden
   L 'tunnel loop started'

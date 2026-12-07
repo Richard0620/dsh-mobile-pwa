@@ -62,6 +62,8 @@ const state = {
   pending: [],
   unseen: 0,
   foreign: new Map(),
+  // F6 接管/交还：用户在手机上手动点过「接管」的 sessionId
+  takenOver: new Set(),
   attn: 0,
   searchQ: '',
   searchItems: null,
@@ -129,6 +131,25 @@ function uuid() {
   return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
 }
 
+// F6 接管/交还：判断「电脑端正在跑」。只对普通宿主 DSH 会话生效：
+// 终端会话（isTerminalSession）和 ACP 会话（isAcpSession）不参与只读接管。
+// 这里不 import features/terminal-session、features/acp：它们都依赖 core/state，
+// core → features 会形成循环依赖；判定口径与那两个函数保持一致（内联）。
+function isDesktopRunning(sid) {
+  const id = String(sid || '');
+  if (!id) return false;
+  if (state.termPane) return false;            // 等价于 isTerminalSession()
+  if (id.startsWith('acp:')) return false;      // 等价于 isAcpSession(sid)
+  const s = (state.sessions || []).find(x => x && x.sessionId === id);
+  if (!s) return false;
+  const running = s.status === 'running' || s.running === true || state.busy;
+  if (!running) return false;
+  const lt = s.lastTurn || {};
+  const rpcId = String(lt.rpcId || lt.clientMessageId || lt.source || '');
+  if (rpcId && !rpcId.startsWith('mobile:')) return true;
+  return lt.origin === 'desktop';
+}
+
 // ---------------------------------------------------------------- 连接方式（中转 / 局域网）
 // 页面原点只有一个（线上那个 https 域名），但「API 打到哪」可以换：把每条请求前缀换成
 // 探测到的局域网入口，页面、SW、缓存、凭据全都不用动。这样才有真正的自动/手动切换。
@@ -144,4 +165,4 @@ const ui = { sessionId:null, body:null, listWrap:null, cardsWrap:null, ta:null, 
 //   - 平移边界按「图片显示尺寸 × (scale-1)/2」夹住，放大后不会把图拖出屏幕找不回来
 function resetUi(next) { for (const k of Object.keys(ui)) delete ui[k]; Object.assign(ui, next); }
 
-export { resetUi, state, ui, uuid };
+export { isDesktopRunning, resetUi, state, ui, uuid };

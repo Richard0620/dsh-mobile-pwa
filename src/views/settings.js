@@ -239,20 +239,60 @@ async function renderSubPage(wrap) {
 // 设置首页要显示真实状态（推送开没开、配了几台设备），但 render() 是同步的：
 // 先把事实缓存起来异步取一次，拿到后只重绘一次设置页（避免每次进都闪）。
 
+// F9：过程播报开关。旧宿主没有这个接口时会回 404 / 非 JSON，当成「暂不支持」，
+// 不弹错，也不影响设置页其他项。
 let settingsFacts = null;
+
+function narrationUnsupported(e) {
+  const code = String((e && e.code) != null ? e.code : '');
+  const status = Number(e && e.status) || 0;
+  return status === 404 || code === '404' || code === 'not-found' || code === 'not-json';
+}
 
 function loadSettingsFacts() {
   if (settingsFacts) return;
-  settingsFacts = { push: '', devices: null };
+  settingsFacts = { push:'', devices:null, narration:false, narrationSupported:true, narrationReady:false, narrationBusy:false };
   Promise.all([
     pushStatus().catch(() => 'off'),
     api('/api/mobile/v1/paired-devices')
       .then(r => (r.devices || r.items || []).length)
       .catch(() => null),
-  ]).then(([push, devices]) => {
-    settingsFacts = { push, devices };
+    api('/api/mobile/v1/narration')
+      .then(r => ({ enabled: !!(r && r.enabled), unsupported: false }))
+      .catch(e => ({ enabled: false, unsupported: narrationUnsupported(e) })),
+  ]).then(([push, devices, narration]) => {
+    settingsFacts = {
+      push, devices,
+      narration: !!(narration && narration.enabled),
+      narrationSupported: !(narration && narration.unsupported),
+      narrationReady: true,
+      narrationBusy: false,
+    };
     if (state.view === 'settings') render();
   });
+}
+
+// 切换过程播报：先乐观翻转，POST 失败再回滚并提示。
+async function toggleNarration() {
+  const facts = settingsFacts;
+  if (!facts) return;
+  if (!facts.narrationReady) { toast('正在读取过程播报设置'); return; }
+  if (!facts.narrationSupported) { toast('当前宿主暂不支持过程播报'); return; }
+  if (facts.narrationBusy) return;
+  const next = !facts.narration;
+  facts.narration = next;
+  facts.narrationBusy = true;
+  if (state.view === 'settings') render();
+  try {
+    await api('/api/mobile/v1/narration', { method:'POST', body: { enabled: next } });
+    facts.narrationBusy = false;
+    toast(next ? '已开启过程播报' : '已关闭过程播报');
+  } catch (e) {
+    facts.narration = !next;
+    facts.narrationBusy = false;
+    toast('过程播报设置失败：' + (e.message || e));
+  }
+  if (state.view === 'settings') render();
 }
 
 
@@ -265,7 +305,7 @@ function renderSettings(wrap) {
         el('div', { class:'acts' }, connPill())),
       sub)));
   loadSettingsFacts();
-  const facts = settingsFacts || { push:'', devices:null };
+  const facts = settingsFacts || { push:'', devices:null, narration:false, narrationSupported:true, narrationReady:false, narrationBusy:false };
   const skin = (() => { try { const v = localStorage.getItem('dsh.skin'); return v === 'carbon' ? '碳黑' : v === 'auto' ? '跟随系统' : '纸面'; } catch { return '纸面'; } })();
   const theme = (() => { try { const t = localStorage.getItem('dsh.theme'); return t === 'light' ? '浅色' : t === 'dark' ? '深色' : '跟随系统'; } catch { return '跟随系统'; } })();
   const chevSvg = '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
@@ -302,6 +342,12 @@ function renderSettings(wrap) {
       setAlwaysDone(!alwaysDone()); pushHeartbeat(); render();
     }),
     row('推送诊断', '订阅端点、最近投递', '', () => { state.view = 'sub'; state.subPage = 'pushdiag'; render(); }),
+  ]));
+  main.append(el('div', { class:'slabel', text:'对话' }), card([
+    sw('过程播报',
+      '长任务中途让模型说明进展（会写入历史并消耗少量 token，默认关闭）'
+        + (facts.narrationSupported ? '' : ' · 当前宿主暂不支持'),
+      facts.narration === true, toggleNarration),
   ]));
   main.append(el('div', { class:'slabel', text:'自动化' }), card([
     row('定时任务', '每天 / 工作日 / 每周 / 仅一次', '', openSchedule),
