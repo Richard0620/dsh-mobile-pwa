@@ -10,7 +10,7 @@
       x-dsh-instance + Authorization（iframe 发不出自定义头，中转只认实例头）。
       这一条**只影响预览前缀**：静态外壳缓存策略、/api/ /push/ /agents/ /__lan_pair
       的豁免列表全部保持原样，预览请求也绝不写缓存。详见文件下方「端口预览」一节。 */
-const CACHE = 'dsh-mobile-v266';
+const CACHE = 'dsh-mobile-v268';
 const SHELL = ['./', './index.html', './manifest.webmanifest'];
 
 const OPEN_CACHE = 'dsh-open';

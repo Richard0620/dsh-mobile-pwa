@@ -2,7 +2,7 @@
 
 > **所有会话、子代理都只改这一份。** 开工前先读；完成一项或发版后立刻更新状态，不要另建清单，也不要只把进度写在聊天里。
 >
-> 最后更新：2026-11-29 · 线上 **v261 / sw v262**（ACP 统一多模型 + 额度卡片）
+> 最后更新：2026-12-07 · 线上 **v267 / sw v268**（v265 终端会话统一 Chat 视图 + v267 F14/F6/F7/F9/B4/B7/B8 + 冒烟脚本）
 > 本轮新增：用无头浏览器（agent-browser，不碰鼠标）在 430×932 / 320×672、明暗两套主题下走查全站，新增 1.4、2.28–2.34 与 P3 一条；截图在 `_screenshots/qa-20261122/`
 > 代码主目录：`D:\Vibe\PWA\pwa`（`main`，主会话负责合并与部署）；**`index.html` 已是构建产物**，改前端要动 `src/` 再 `node scripts/build.mjs`
 
@@ -36,7 +36,8 @@
 | **F13 端口预览 · 可行性报告** | 分支 `feature/f13-preview-probe`（`a6e017b`）：`docs/design/F13-preview-probe/REPORT.md` | 已交付，结论已进本文 §9.4 | 无（分支即存档，不合并） |
 | **F3/F4/F5 设计稿（留档）** | 分支 `feature/f3-f5-designs`（`113e559`） | 功能 v251 已上线，设计稿只在分支 | 需要时 `git show` 取；不合并 |
 | **Antigravity Remote 菜单项** | 分支 `wip/antigravity-remote`（`b843c79`），实改 `src/views/list.js` | **不能直接合**：它还改了 `index.html`（现在是构建产物）+ 旧版本号 | 丢弃 `index.html`/版本号改动，只保留 list.js 那一行菜单；取新版本号后 `node scripts/build.mjs` |
-| **F14 端口预览 · 写操作/交互** | 本文 §9.6 | 用户 2026-12-01 提出「很多端口需要交互，纯只读不是个事儿」；**未设计** | 先拍板 3 个问题（默认允许写？方法范围？cookie 是否按端口隔离）→ 出设计图（含确认弹层）→ 改 `preview-bundle/index.js` + `src/features/preview.js` |
+| **F14 端口预览 · 写操作/交互** | 本文 §9.6；`preview-bundle/index.js`、`sw.js`、`src/features/preview.js` | ✅ 已实现并上线 v267 / sw v268：默认只读 + 10 分钟单端口可写确认 sheet + POST/PUT/PATCH/DELETE 请求体转发 + Set-Cookie 按 ticket 前缀隔离 + 3xx Location 重写 + 80/80 单测 PASS | 需将更新后的 `preview-bundle/index.js` 随宿主重启生效 |
+| **终端会话统一 Chat 视图** | `src/features/terminal-session.js`、`src/features/terminal.js`、`src/views/session.js`、`agents/bridge.mjs` | ✅ 已上线 v265 / sw v266（PR #71）+ v267 补齐 B4/B7/B8 与 `agents/start.ps1` 隧道防撞修复 | 本机 `agents/bridge.mjs` 重启切换至 `pwa` 主目录后 `/dsh/permission` 与 `?view=term` 即刻生效 |
 | **preview 工具（已入库）** | `preview/deploy-preview.ps1`、`preview/README.md` | 2026-11-29 从 `feature/preview-env` 摘进 main，该分支已删 | 以后发预览：`powershell -File preview/deploy-preview.ps1 -Branch <b> -Repo <worktree> -Slug <s>` |
 | **验证截图归档** | 本地 `D:\Vibe\PWA\_screenshots\archive-20261129\`（**不入库**） | 238 张 `docs/**/*.png` 已从 git 与工作区移除（40MB），`.gitignore` 已加规则 | 以后只提交 `REPORT.md`；截图留在本地目录并在报告里写路径 |
 
@@ -532,10 +533,10 @@ node --check $env:TEMP\app.mjs
 | P1 | F3 | 子代理目录与面板 | 子代理会话混在列表里当普通会话，无父子关系、无入口、无打断 | ✅ `/subagents`、`/subagents/interrupt` | 中 | ✅ 复验 12 PASS / 0 FAIL（`c7da5e5`），待合并 |
 | P1 | F4 | 停止交代卡 | 点停止后只有「已停止」 | ✅ `/session/stop-summary` | 小 | ✅ 验证全 PASS（`f345`），待合并 |
 | P1 | F5 | 定时任务页 | 0 条路由 | ✅ `/schedule/*`（9 条） | 中 | ✅ 验证全 PASS（`f345`），待合并 |
-| P1 | F6 | 接管/交还的只读语义 | 任何会话都能直接发，只靠 queue/steer 兜 | 不需要（用 `mobile:` rpcId 前缀判来源） | 中 | ⬜ |
-| P1 | F7 | 断线静默重连 | SSE 3s 重试，UI 可能立刻翻转 | 不需要 | 小 | ⬜ |
+| P1 | F6 | 接管/交还的只读语义 | 桌面端运行中默认只读 + 接管/交还条 | 不需要（用 `mobile:` rpcId 前缀判来源） | 中 | ✅ 已上线 v267 |
+| P1 | F7 | 断线静默重连 | 5s 静默宽限 + 800ms 淡出防抖 | 不需要 | 小 | ✅ 已上线 v267 |
 | P2 | F8 | 消息缓存迁 IndexedDB | localStorage：单会话 300KB、最多 10 会话、120 条 | 不需要 | 中 | ✅ 三轮验证通过（13 PASS / 0 FAIL，`e7b4d7e`），待用户真机确认后合并 |
-| P2 | F9 | 过程播报开关 | 未接 | ✅ `/narration`（默认关，来源 `mobile-narration`） | 小 | ⬜ |
+| P2 | F9 | 过程播报开关 | 设置页已接 `/narration`（默认关） | ✅ `/narration`（默认关，来源 `mobile-narration`） | 小 | ✅ 已上线 v267 |
 | P2 | F10 | mux 单连接 | 每条请求 + 一条 SSE | ✅ `/mux`（兜底仍走 HTTPS+SSE） | 中 | ⬜ |
 | P2 | F11 | 多宿主会话列表 | 一次一个宿主 | ⚠️ `x-dsh-instance` 头有，中转侧待验证 | 大 | ⬜ |
 | P3 | F12 | 工作流运行树 | 未接 | ✅ 随消息/流下发（`workflow-runs.js` 折 run→phase→member） | 中 | ⬜ |
