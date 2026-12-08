@@ -6,9 +6,79 @@ import { saveDraft } from '../core/format.js';
 import { api } from '../core/api.js';
 import { sheetIconSVG } from './sheet.js';
 
+// 终端兜底：DSH 桌面端插件没开 / 凭据失效时，直接问本机 bridge 要目录（只读）。
+// 这里直接读 localStorage，不 import features/terminal.js —— 它反过来 import 了本文件，
+// 走 import 会形成循环依赖。
+function bridgeToken() {
+  try { return localStorage.getItem('bridge_token') || ''; } catch { return ''; }
+}
+
+// 把 bridge 返回的绝对路径拆成面包屑；Windows 保留盘符，POSIX 从根开始。
+function bridgeCrumbs(p) {
+  const raw = String(p || '').replace(/\\/g, '/');
+  if (!raw) return [];
+  const parts = raw.split('/').filter(Boolean);
+  const out = [];
+  if (/^[A-Za-z]:/.test(raw)) {
+    const drive = parts.shift() + '/';
+    out.push({ name: drive.slice(0, 2), path: drive });
+    let acc = drive;
+    for (const part of parts) {
+      acc += (acc.endsWith('/') ? '' : '/') + part;
+      out.push({ name: part, path: acc });
+    }
+    return out;
+  }
+  out.push({ name: '/', path: '/' });
+  let acc = '/';
+  for (const part of parts) {
+    acc += (acc.endsWith('/') ? '' : '/') + part;
+    out.push({ name: part, path: acc });
+  }
+  return out;
+}
+
+// bridge entries → file-drawer 现有结构（kind/hidden/modified/size/name/path）
+function mapBridgeListing(j) {
+  const dir = String((j && j.path) || '');
+  const entries = (Array.isArray(j && j.entries) ? j.entries : [])
+    .filter((e) => e && e.path)
+    .map((e) => ({
+      name: String(e.name || ''),
+      path: String(e.path),
+      kind: e.isDir ? 'folder' : 'file',
+      hidden: /^\./.test(String(e.name || '')),
+      modified: 0,
+      size: Number(e.size) || 0,
+    }));
+  return {
+    path: dir,
+    parent: String((j && j.parent) || ''),
+    home: '',
+    crumbs: bridgeCrumbs(dir),
+    entries,
+  };
+}
+
 async function fetchListing(path) {
-  const r = await api('/api/mobile/v1/directory/listing?path=' + encodeURIComponent(path || ''));
-  return r.listing || null;
+  try {
+    const r = await api('/api/mobile/v1/directory/listing?path=' + encodeURIComponent(path || ''));
+    return r.listing || null;
+  } catch (e) {
+    // 没有宿主 token，或正停在终端界面（Chat 终端 / 原始终端浮层）：宿主目录接口可能
+    // 401 / 不可用，此时无缝回退到 bridge 的只读目录，终端左滑 + 多选引用照常能用。
+    const termish = !state.token || !!state.termPane || !!document.querySelector('.termoverlay');
+    const tk = bridgeToken();
+    if (!termish || !tk) throw e;
+    const r = await fetch('/agents/fs/listing?path=' + encodeURIComponent(path || ''), {
+      headers: { Authorization: 'Bearer ' + tk },
+      cache: 'no-store',
+    });
+    if (!r.ok) throw e;
+    const j = await r.json().catch(() => null);
+    if (!j || j.ok !== true) throw e;
+    return mapBridgeListing(j);
+  }
 }
 
 /** 两个目录路径是否同一层：Windows 不区分大小写，尾部分隔符不算差异。 */

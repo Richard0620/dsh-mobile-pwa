@@ -96,6 +96,8 @@ const state = {
   scheduleDetail: null,
   scheduleHighlight: '',
   tab: 'all',
+  // 仅用远程终端 / 多模型：不走 DSH 宿主配对也允许进主界面
+  guestMode: false,
   acpSessions: [],
   acpAllTasks: [],
   acpError: '',

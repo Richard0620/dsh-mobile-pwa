@@ -1371,7 +1371,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v267';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v269';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -1610,6 +1610,8 @@ const state = {
   scheduleDetail: null,
   scheduleHighlight: '',
   tab: 'all',
+  // 仅用远程终端 / 多模型：不走 DSH 宿主配对也允许进主界面
+  guestMode: false,
   acpSessions: [],
   acpAllTasks: [],
   acpError: '',
@@ -2288,6 +2290,7 @@ const __m6 = (() => {
 const { render } = __m0;
 const { LS } = __m1;
 const { state } = __m2;
+const { toast } = __m4;
 
 function apiUrl(path) {
   return state.apiBase ? state.apiBase.replace(/\/+$/, '') + path : path;
@@ -2321,12 +2324,34 @@ async function api(path, { method='GET', body, auth=true } = {}) {
       || (data && typeof data.message === 'string' ? data.message : '')
       || res.statusText || '请求失败';
     const code = (errObj && errObj.code) || res.status;
-    // 设备被吊销/凭据失效：直接回配对页，别让界面停在"还没有会话"这种误导性的空状态
-    if (auth && (res.status === 401 || code === 'device-revoked')) {
+    // 设备被吊销/凭据失效：清掉宿主 token。但终端 / 多模型有自己的凭据
+    //（bridge_token / acp token），不跟着 DSH 桌面端一起失效——只提示断开，
+    // 用户还停在终端页面就继续保持，别把人踢回配对页、也别打断正在跑的会话。
+    if (auth && state.token && (res.status === 401 || code === 'device-revoked')) {
+      let bridgeTok = '';
+      let acpTok = '';
+      try {
+        bridgeTok = localStorage.getItem('bridge_token') || '';
+        acpTok = localStorage.getItem('dsh.acp.token') || '';
+      } catch {}
+      const hasTermAuth = Boolean(state.termPane || state.guestMode || bridgeTok || acpTok);
       state.authError = `登录已失效（${errMsg}），请重新配对或用恢复链接登录`;
       state.token = ''; state.instanceId = '';
       try { localStorage.removeItem(LS.token); localStorage.removeItem(LS.inst); } catch {}
-      state.view = 'list'; render();
+      if (hasTermAuth) {
+        // 不在终端/多模型界面上时，落到仍然可用的那个 Tab；已经在终端页则原地不动。
+        const onTermSurface = !!state.termPane
+          || (state.view === 'list' && (state.tab === 'terminal' || state.tab === 'acp'))
+          || (state.view === 'session' && String(state.sessionId || '').startsWith('acp:'));
+        if (!onTermSurface) {
+          state.view = 'list';
+          state.tab = (bridgeTok || !acpTok) ? 'terminal' : 'acp';
+        }
+        toast('DSH 桌面插件已断开，终端/多模型仍可继续使用');
+        render();
+      } else {
+        state.view = 'list'; render();
+      }
     }
     const e = new Error(errMsg);
     e.code = code;
@@ -2450,13 +2475,18 @@ async function resolveNetMode() {
       : { base:'', channel:'relay', error:p.error };
   }
   const list = await lanCandidates();
-  let lastError = '';
-  for (const b of list) {
-    const p = await probeHealth(b);
-    if (p.ok) return { base: b, channel:'lan', ms:p.ms, instanceId:p.instanceId };
-    lastError = p.error;
+  // 并行竞速：所有候选同时探（各自 1.5s 超时），谁先健康响应就用谁，
+  // 而不是串行等前面几个超时，换 Wi-Fi 时能快很多。
+  const probed = await Promise.all(list.map((b) =>
+    probeHealth(b, 1500).then((p) => ({ base: b, ...p }))));
+  const reachable = probed.filter((p) => p.ok).sort((a, b) => (a.ms || 0) - (b.ms || 0));
+  if (reachable.length) {
+    const best = reachable[0];
+    return { base: best.base, channel:'lan', ms:best.ms, instanceId:best.instanceId };
   }
-  return { base:'', channel:'relay', error: list.length ? (lastError || '局域网不可达') : '没有局域网候选' };
+  // 全部不可达才回落到中转；带一个有意义的原因给连接状态胶囊提示。
+  const firstError = (probed.find((p) => p && p.error && !/^HTTP /.test(p.error)) || probed.find((p) => p && p.error) || {}).error || '';
+  return { base:'', channel:'relay', error: list.length ? (firstError || '局域网不可达') : '没有局域网候选' };
 }
 
 // 换道：关掉旧的长连接 → 用新基址重连并刷新数据。启动阶段由启动流程自己拉，不在这里重来。
@@ -3312,9 +3342,79 @@ const { saveDraft } = __m10;
 const { api } = __m6;
 const { sheetIconSVG } = __m13;
 
+// 终端兜底：DSH 桌面端插件没开 / 凭据失效时，直接问本机 bridge 要目录（只读）。
+// 这里直接读 localStorage，不 import features/terminal.js —— 它反过来 import 了本文件，
+// 走 import 会形成循环依赖。
+function bridgeToken() {
+  try { return localStorage.getItem('bridge_token') || ''; } catch { return ''; }
+}
+
+// 把 bridge 返回的绝对路径拆成面包屑；Windows 保留盘符，POSIX 从根开始。
+function bridgeCrumbs(p) {
+  const raw = String(p || '').replace(/\\/g, '/');
+  if (!raw) return [];
+  const parts = raw.split('/').filter(Boolean);
+  const out = [];
+  if (/^[A-Za-z]:/.test(raw)) {
+    const drive = parts.shift() + '/';
+    out.push({ name: drive.slice(0, 2), path: drive });
+    let acc = drive;
+    for (const part of parts) {
+      acc += (acc.endsWith('/') ? '' : '/') + part;
+      out.push({ name: part, path: acc });
+    }
+    return out;
+  }
+  out.push({ name: '/', path: '/' });
+  let acc = '/';
+  for (const part of parts) {
+    acc += (acc.endsWith('/') ? '' : '/') + part;
+    out.push({ name: part, path: acc });
+  }
+  return out;
+}
+
+// bridge entries → file-drawer 现有结构（kind/hidden/modified/size/name/path）
+function mapBridgeListing(j) {
+  const dir = String((j && j.path) || '');
+  const entries = (Array.isArray(j && j.entries) ? j.entries : [])
+    .filter((e) => e && e.path)
+    .map((e) => ({
+      name: String(e.name || ''),
+      path: String(e.path),
+      kind: e.isDir ? 'folder' : 'file',
+      hidden: /^\./.test(String(e.name || '')),
+      modified: 0,
+      size: Number(e.size) || 0,
+    }));
+  return {
+    path: dir,
+    parent: String((j && j.parent) || ''),
+    home: '',
+    crumbs: bridgeCrumbs(dir),
+    entries,
+  };
+}
+
 async function fetchListing(path) {
-  const r = await api('/api/mobile/v1/directory/listing?path=' + encodeURIComponent(path || ''));
-  return r.listing || null;
+  try {
+    const r = await api('/api/mobile/v1/directory/listing?path=' + encodeURIComponent(path || ''));
+    return r.listing || null;
+  } catch (e) {
+    // 没有宿主 token，或正停在终端界面（Chat 终端 / 原始终端浮层）：宿主目录接口可能
+    // 401 / 不可用，此时无缝回退到 bridge 的只读目录，终端左滑 + 多选引用照常能用。
+    const termish = !state.token || !!state.termPane || !!document.querySelector('.termoverlay');
+    const tk = bridgeToken();
+    if (!termish || !tk) throw e;
+    const r = await fetch('/agents/fs/listing?path=' + encodeURIComponent(path || ''), {
+      headers: { Authorization: 'Bearer ' + tk },
+      cache: 'no-store',
+    });
+    if (!r.ok) throw e;
+    const j = await r.json().catch(() => null);
+    if (!j || j.ok !== true) throw e;
+    return mapBridgeListing(j);
+  }
 }
 
 /** 两个目录路径是否同一层：Windows 不区分大小写，尾部分隔符不算差异。 */
@@ -6245,187 +6345,8 @@ function openTerminal(paneId, cwdHint, opts) {
 return { loadTermAgents, newTerminal, renderTerminalTab, termAgents, termToken };
 })();
 
-// === src/features/voice.js ===
-const __m23 = (() => {
-const { paintProg } = __m0;
-const { SPEECH_AUTO_KEY, SPEECH_HOLD_KEY } = __m1;
-const { state, ui } = __m2;
-const { toast } = __m4;
-const { sheetIconSVG } = __m13;
-
-function speechHoldOn() {
-  try {
-    const v = localStorage.getItem(SPEECH_HOLD_KEY);
-    return v == null ? true : v === '1';   // 默认开；只有明确写 '0' 才算关
-  } catch { return true; }
-}
-
-function setSpeechHold(v) { try { localStorage.setItem(SPEECH_HOLD_KEY, v ? '1' : '0'); } catch {} }
-
-function speechAutoOn() { try { return localStorage.getItem(SPEECH_AUTO_KEY) === '1'; } catch { return false; } }
-
-function setSpeechAuto(v) { try { localStorage.setItem(SPEECH_AUTO_KEY, v ? '1' : '0'); } catch {} }
-
-function speechRecogCtor() {
-  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
-}
-
-function speechSynthOK() {
-  return typeof window !== 'undefined' && 'speechSynthesis' in window
-    && typeof window.SpeechSynthesisUtterance === 'function';
-}
-
-const voiceState = { deniedShown: false };
-
-let speakState = null;
-
-let speechPrimed = false;
-// iOS 要求第一次 speak 由用户手势触发；自动朗读没有手势，先在首次点按时用一条静音
-// utterance 解锁（只在没有任何朗读时做，避免打断正在播的）。
-
-function primeSpeech() {
-  if (speechPrimed || !speechSynthOK() || state.speaking) return;
-  speechPrimed = true;
-  try {
-    const u = new SpeechSynthesisUtterance(' ');
-    u.volume = 0;
-    window.speechSynthesis.speak(u);
-    setTimeout(() => {
-      try { if (!state.speaking && !speakState) window.speechSynthesis.cancel(); } catch {}
-    }, 0);
-  } catch {}
-}
-
-function splitSentences(text) {
-  const s = String(text || '').replace(/\r/g, '').trim();
-  if (!s) return [];
-  const parts = s.split(/((?:[。！？!?]|\n)+)/);
-  const out = [];
-  for (let i = 0; i < parts.length; i += 2) {
-    const t = (parts[i] + (parts[i + 1] || '')).trim();
-    if (t) out.push(t);
-  }
-  return out;
-}
-// 朗读不要把 markdown 符号念出来；代码块只播一句占位
-
-function speechPlain(s) {
-  return String(s || '')
-    .replace(/```[\s\S]*?```/g, ' 代码块 ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/^\s{0,3}#{1,6}\s*/gm, '')
-    .replace(/[*_~|>]/g, ' ')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-
-function speakBtnHtml(on) {
-  const svg = sheetIconSVG(on ? 'square' : 'speaker');
-  return (svg ? '<span class="ic">' + svg + '</span>' : '') + '<span class="lb">' + (on ? '停止朗读' : '朗读') + '</span>';
-}
-
-
-function syncSpeakButtons() {
-  for (const b of document.querySelectorAll('[data-speak-mid]')) {
-    const on = !!(state.speaking && state.speakMsgId === b.getAttribute('data-speak-mid'));
-    b.innerHTML = speakBtnHtml(on);
-  }
-}
-
-
-function stopSpeak() {
-  if (!state.speaking && !speakState) return;
-  speakState = null;
-  state.speaking = false;
-  state.speakIndex = 0;
-  state.speakTotal = 0;
-  state.speakMsgId = null;
-  try { window.speechSynthesis.cancel(); } catch {}
-  syncSpeakButtons();
-  paintProg(true);
-}
-
-
-function nextSpeakChunk() {
-  const st = speakState;
-  if (!st) return;
-  st.i++;
-  if (st.i >= st.chunks.length) { stopSpeak(); return; }
-  state.speakIndex = st.i + 1;
-  paintProg(true);
-  const u = new SpeechSynthesisUtterance(st.chunks[st.i]);
-  u.lang = 'zh-CN';
-  u.rate = 1;
-  u.onend = () => { if (speakState === st) nextSpeakChunk(); };
-  u.onerror = () => { if (speakState === st) stopSpeak(); };
-  try { window.speechSynthesis.speak(u); } catch { stopSpeak(); }
-}
-
-
-function speakText(text, msgId) {
-  if (!speechSynthOK()) { toast('这个浏览器不支持朗读'); return; }
-  const chunks = splitSentences(speechPlain(text));
-  if (!chunks.length) { toast('这条消息没有可朗读的文字'); return; }
-  stopSpeak();
-  speakState = { chunks, i: -1 };
-  state.speaking = true;
-  state.speakTotal = chunks.length;
-  state.speakIndex = 1;
-  state.speakMsgId = msgId == null ? null : String(msgId);
-  syncSpeakButtons();
-  paintProg(true);
-  nextSpeakChunk();
-}
-
-
-function assistantSpeechBody(m) {
-  if (!m || m.role === 'user') return '';
-  const blocks = m.blocks || [];
-  const txt = (m.text && m.text.trim())
-    ? m.text
-    : blocks.filter(b => b.type === 'text' && b.text).map(b => b.text).join('\n');
-  return String(txt || '').trim();
-}
-// 一轮结束后自动读最新一条回复（设置里默认关闭）
-
-function autoReadLatest(items) {
-  if (!speechSynthOK() || !speechAutoOn()) return;
-  if (document.visibilityState !== 'visible') return;
-  for (let i = (items || []).length - 1; i >= 0; i--) {
-    const m = items[i];
-    if (!m) continue;
-    if (m.role === 'user') break;
-    const body = assistantSpeechBody(m);
-    if (body) { speakText(body, m.id); return; }
-  }
-}
-
-// 切走 / 切后台时收掉还没松手的识别（录音不能带到别的会话）
-
-function cancelVoiceInput() {
-  const rec = state.rec;
-  if (!rec) return;
-  rec.cancelled = true;
-  state.rec = null;
-  try { rec.recog.abort(); } catch {}
-  if (ui && ui.ta && typeof rec.base === 'string') { try { ui.ta.textContent = rec.base; } catch {} }
-  if (ui && ui.voiceBar) ui.voiceBar.style.display = 'none';
-  if (ui && ui.micBtn) ui.micBtn.classList.remove('on');
-  try { ui && ui.syncInputButtons && ui.syncInputButtons(); } catch {}
-  paintProg(true);
-}
-
-// 子代理目录刷新会重画父会话；用户不在底部时，重画不能把他弹回底部（否则打开子代理
-// 面板那一下就把阅读位置丢了，返回时 openSubagentView 再快照到的已经是底部）。
-return { autoReadLatest, cancelVoiceInput, primeSpeech, setSpeechAuto, setSpeechHold, speakBtnHtml, speakText, speechAutoOn, speechHoldOn, speechRecogCtor, speechSynthOK, stopSpeak, voiceState };
-})();
-
 // === src/features/acp.js ===
-const __m24 = (() => {
+const __m23 = (() => {
 const { state } = __m2;
 const { el } = __m3;
 
@@ -6956,6 +6877,185 @@ async function loadAcpSubagentMessages(childSid) {
 return { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, ACP_TOKEN_KEY, acpApi, acpCancel, acpEventsToMessages, acpModelSupportsLevel, acpOpenStream, acpRespondPermission, acpSend, acpSetMode, acpSetModel, acpTaskIdOf, acpTaskMeta, acpToken, acpUploadAttachment, buildQuotaCard, createAcpTask, fmtResetIn, formatQuotaSub, isAcpSession, loadAcpSessionData, loadAcpSubagentMessages, loadAcpSubagentsFor, loadAcpTasks, loadQuota, normPath, setAcpToken };
 })();
 
+// === src/features/voice.js ===
+const __m24 = (() => {
+const { paintProg } = __m0;
+const { SPEECH_AUTO_KEY, SPEECH_HOLD_KEY } = __m1;
+const { state, ui } = __m2;
+const { toast } = __m4;
+const { sheetIconSVG } = __m13;
+
+function speechHoldOn() {
+  try {
+    const v = localStorage.getItem(SPEECH_HOLD_KEY);
+    return v == null ? true : v === '1';   // 默认开；只有明确写 '0' 才算关
+  } catch { return true; }
+}
+
+function setSpeechHold(v) { try { localStorage.setItem(SPEECH_HOLD_KEY, v ? '1' : '0'); } catch {} }
+
+function speechAutoOn() { try { return localStorage.getItem(SPEECH_AUTO_KEY) === '1'; } catch { return false; } }
+
+function setSpeechAuto(v) { try { localStorage.setItem(SPEECH_AUTO_KEY, v ? '1' : '0'); } catch {} }
+
+function speechRecogCtor() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function speechSynthOK() {
+  return typeof window !== 'undefined' && 'speechSynthesis' in window
+    && typeof window.SpeechSynthesisUtterance === 'function';
+}
+
+const voiceState = { deniedShown: false };
+
+let speakState = null;
+
+let speechPrimed = false;
+// iOS 要求第一次 speak 由用户手势触发；自动朗读没有手势，先在首次点按时用一条静音
+// utterance 解锁（只在没有任何朗读时做，避免打断正在播的）。
+
+function primeSpeech() {
+  if (speechPrimed || !speechSynthOK() || state.speaking) return;
+  speechPrimed = true;
+  try {
+    const u = new SpeechSynthesisUtterance(' ');
+    u.volume = 0;
+    window.speechSynthesis.speak(u);
+    setTimeout(() => {
+      try { if (!state.speaking && !speakState) window.speechSynthesis.cancel(); } catch {}
+    }, 0);
+  } catch {}
+}
+
+function splitSentences(text) {
+  const s = String(text || '').replace(/\r/g, '').trim();
+  if (!s) return [];
+  const parts = s.split(/((?:[。！？!?]|\n)+)/);
+  const out = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const t = (parts[i] + (parts[i + 1] || '')).trim();
+    if (t) out.push(t);
+  }
+  return out;
+}
+// 朗读不要把 markdown 符号念出来；代码块只播一句占位
+
+function speechPlain(s) {
+  return String(s || '')
+    .replace(/```[\s\S]*?```/g, ' 代码块 ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s*/gm, '')
+    .replace(/[*_~|>]/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+
+function speakBtnHtml(on) {
+  const svg = sheetIconSVG(on ? 'square' : 'speaker');
+  return (svg ? '<span class="ic">' + svg + '</span>' : '') + '<span class="lb">' + (on ? '停止朗读' : '朗读') + '</span>';
+}
+
+
+function syncSpeakButtons() {
+  for (const b of document.querySelectorAll('[data-speak-mid]')) {
+    const on = !!(state.speaking && state.speakMsgId === b.getAttribute('data-speak-mid'));
+    b.innerHTML = speakBtnHtml(on);
+  }
+}
+
+
+function stopSpeak() {
+  if (!state.speaking && !speakState) return;
+  speakState = null;
+  state.speaking = false;
+  state.speakIndex = 0;
+  state.speakTotal = 0;
+  state.speakMsgId = null;
+  try { window.speechSynthesis.cancel(); } catch {}
+  syncSpeakButtons();
+  paintProg(true);
+}
+
+
+function nextSpeakChunk() {
+  const st = speakState;
+  if (!st) return;
+  st.i++;
+  if (st.i >= st.chunks.length) { stopSpeak(); return; }
+  state.speakIndex = st.i + 1;
+  paintProg(true);
+  const u = new SpeechSynthesisUtterance(st.chunks[st.i]);
+  u.lang = 'zh-CN';
+  u.rate = 1;
+  u.onend = () => { if (speakState === st) nextSpeakChunk(); };
+  u.onerror = () => { if (speakState === st) stopSpeak(); };
+  try { window.speechSynthesis.speak(u); } catch { stopSpeak(); }
+}
+
+
+function speakText(text, msgId) {
+  if (!speechSynthOK()) { toast('这个浏览器不支持朗读'); return; }
+  const chunks = splitSentences(speechPlain(text));
+  if (!chunks.length) { toast('这条消息没有可朗读的文字'); return; }
+  stopSpeak();
+  speakState = { chunks, i: -1 };
+  state.speaking = true;
+  state.speakTotal = chunks.length;
+  state.speakIndex = 1;
+  state.speakMsgId = msgId == null ? null : String(msgId);
+  syncSpeakButtons();
+  paintProg(true);
+  nextSpeakChunk();
+}
+
+
+function assistantSpeechBody(m) {
+  if (!m || m.role === 'user') return '';
+  const blocks = m.blocks || [];
+  const txt = (m.text && m.text.trim())
+    ? m.text
+    : blocks.filter(b => b.type === 'text' && b.text).map(b => b.text).join('\n');
+  return String(txt || '').trim();
+}
+// 一轮结束后自动读最新一条回复（设置里默认关闭）
+
+function autoReadLatest(items) {
+  if (!speechSynthOK() || !speechAutoOn()) return;
+  if (document.visibilityState !== 'visible') return;
+  for (let i = (items || []).length - 1; i >= 0; i--) {
+    const m = items[i];
+    if (!m) continue;
+    if (m.role === 'user') break;
+    const body = assistantSpeechBody(m);
+    if (body) { speakText(body, m.id); return; }
+  }
+}
+
+// 切走 / 切后台时收掉还没松手的识别（录音不能带到别的会话）
+
+function cancelVoiceInput() {
+  const rec = state.rec;
+  if (!rec) return;
+  rec.cancelled = true;
+  state.rec = null;
+  try { rec.recog.abort(); } catch {}
+  if (ui && ui.ta && typeof rec.base === 'string') { try { ui.ta.textContent = rec.base; } catch {} }
+  if (ui && ui.voiceBar) ui.voiceBar.style.display = 'none';
+  if (ui && ui.micBtn) ui.micBtn.classList.remove('on');
+  try { ui && ui.syncInputButtons && ui.syncInputButtons(); } catch {}
+  paintProg(true);
+}
+
+// 子代理目录刷新会重画父会话；用户不在底部时，重画不能把他弹回底部（否则打开子代理
+// 面板那一下就把阅读位置丢了，返回时 openSubagentView 再快照到的已经是底部）。
+return { autoReadLatest, cancelVoiceInput, primeSpeech, setSpeechAuto, setSpeechHold, speakBtnHtml, speakText, speechAutoOn, speechHoldOn, speechRecogCtor, speechSynthOK, stopSpeak, voiceState };
+})();
+
 // === src/features/steps.js ===
 const __m25 = (() => {
 const { loadStopSummary, paintSession } = __m0;
@@ -6963,8 +7063,8 @@ const { state, ui } = __m2;
 const { el } = __m3;
 const { toast } = __m4;
 const { api } = __m6;
-const { acpCancel, isAcpSession } = __m24;
-const { speechAutoOn, stopSpeak } = __m23;
+const { acpCancel, isAcpSession } = __m23;
+const { speechAutoOn, stopSpeak } = __m24;
 
 function markBusy(on) {
   const now = !!on;
@@ -7578,7 +7678,7 @@ const { setNetMode } = __m7;
 const { openSheet } = __m13;
 const { openInfoBox } = __m11;
 const { openFileDrawer, samePath } = __m15;
-const { acpSetModel, acpTaskMeta, buildQuotaCard, isAcpSession, loadQuota } = __m24;
+const { acpSetModel, acpTaskMeta, buildQuotaCard, isAcpSession, loadQuota } = __m23;
 
 function workspaceOf(sessionId) {
   for (const w of state.workspaces) {
@@ -8289,7 +8389,7 @@ const { el } = __m3;
 const { toast } = __m4;
 const { mdToHtml } = __m18;
 const { api } = __m6;
-const { acpCancel, isAcpSession, loadAcpSubagentMessages, loadAcpSubagentsFor } = __m24;
+const { acpCancel, isAcpSession, loadAcpSubagentMessages, loadAcpSubagentsFor } = __m23;
 const { fmtElapsed } = __m25;
 
 const SUB_META = {
@@ -8724,7 +8824,7 @@ const { toast } = __m4;
 const { saveDraft } = __m10;
 const { api } = __m6;
 const { syncBadge } = __m8;
-const { acpRespondPermission } = __m24;
+const { acpRespondPermission } = __m23;
 const { refreshTerminalSession, sendTerminalKey } = __m21;
 
 function queueText(it) {
@@ -9057,12 +9157,12 @@ const { api } = __m6;
 const { openStream } = __m29;
 const { markOpened, markRead, markSessionSeen, syncBadge } = __m8;
 const { closeDrawer, paintOpenDrawer } = __m14;
-const { autoReadLatest, cancelVoiceInput, stopSpeak } = __m23;
+const { autoReadLatest, cancelVoiceInput, stopSpeak } = __m24;
 const { applyLiveSteps, beginTurn, endTurn, findTodoPhase, markBusy, paintProg, phaseFromMessages, refreshStepsSheet, resetSteps, samePhase, syncBusyTicker } = __m25;
 const { turnFromFrame } = __m26;
 const { loadSubagents } = __m30;
 const { pushCard } = __m31;
-const { acpOpenStream, acpToken, isAcpSession, loadAcpSessionData, loadAcpTasks } = __m24;
+const { acpOpenStream, acpToken, isAcpSession, loadAcpSessionData, loadAcpTasks } = __m23;
 const { loadModel } = __m28;
 const { cleanupTerminalSession } = __m21;
 
@@ -9448,6 +9548,7 @@ function renderPair() {
       localStorage.setItem(LS.inst, state.instanceId);
       state.view = 'list';
       state.authError = '';
+      state.guestMode = false;
       render();
       // 退登后同一页重登：v2 缓存层已复位，这里把库重新起起来（不 await，别挡首屏）
       if (CACHE_V2 && !idbState.ready) idbInit();
@@ -9473,6 +9574,7 @@ function renderPair() {
     localStorage.setItem(LS.token, state.token);
     if (state.instanceId) localStorage.setItem(LS.inst, state.instanceId);
     state.authError = '';
+    state.guestMode = false;
     state.view = 'list';
     render();
     // 恢复链接是「退登后同页重登」的主要路径：同样要把 v2 库重新起起来
@@ -9488,6 +9590,16 @@ function renderPair() {
     el('div', { style:'display:flex;gap:8px;align-items:stretch' },
       el('div', { style:'flex:1;min-width:0;display:flex' }, input), pasteBtn),
     btn, err, recHint, rec, recPaste, recBtn,
+    // 没有 DSH 桌面端也能用：直接进终端 Tab（还没填 bridge_token 时那里就是连接卡片）
+    el('div', { style:'text-align:center;margin-top:16px' },
+      el('button', { class:'btn', style:'width:auto;padding:0 16px;font-size:12.5px;color:var(--dim)',
+        onclick: () => {
+          state.guestMode = true;
+          state.view = 'list';
+          state.tab = 'terminal';
+          state.authError = '';
+          render();
+        } }, '仅用远程终端 / 多模型')),
     el('div', { style:'text-align:center;color:var(--dim);font-size:11.5px;opacity:.7;margin-top:10px',
       text:`版本 ${APP_VERSION}` }),
   ));
@@ -11215,7 +11327,7 @@ const { openSheet, sheetIconSVG } = __m13;
 const { NAV_ICONS, connPill } = __m11;
 const { buildSearchResults, hlText } = __m34;
 const { loadTermAgents, renderTerminalTab, termAgents } = __m22;
-const { acpToken, loadAcpTasks, normPath, setAcpToken } = __m24;
+const { acpToken, loadAcpTasks, normPath, setAcpToken } = __m23;
 const { openPortPreview } = __m35;
 const { toast } = __m4;
 const { loadArchived, newWorkspace, openNewSessionSheet, openRecovery, openSessionMenu, openStats, openWorkspaceMenu, reloadApp, unarchiveSession, workspaceOf } = __m28;
@@ -11545,7 +11657,7 @@ const { api } = __m6;
 const { openSheet, sheetIconSVG } = __m13;
 const { heroBackHeader } = __m11;
 const { createWorkspaceAt, openWorkspacePicker } = __m28;
-const { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, buildQuotaCard, createAcpTask, formatQuotaSub, loadQuota } = __m24;
+const { ACP_PRESET_MODELS, ACP_THOUGHT_LEVELS, acpSetModel, acpToken, buildQuotaCard, createAcpTask, formatQuotaSub, loadQuota } = __m23;
 const { openSession, refreshAll } = __m32;
 
 function renderNewSession(wrap) {
@@ -11707,13 +11819,13 @@ const { NAV_ICONS, headerEl, openInfoBox } = __m11;
 const { hydrateImages, openImageFull } = __m17;
 const { openFileDrawer } = __m15;
 const { hydrateAttachments, openFileCard, splitAttachmentNotes, uploadFile } = __m20;
-const { cancelVoiceInput, speakBtnHtml, speakText, speechHoldOn, speechRecogCtor, stopSpeak, voiceState } = __m23;
+const { cancelVoiceInput, speakBtnHtml, speakText, speechHoldOn, speechRecogCtor, stopSpeak, voiceState } = __m24;
 const { markBusy, paintProg, stopRun, syncBusyTicker } = __m25;
 const { renderStopCard, revealStopCard, stopSummaryItem } = __m26;
 const { renderSubagentBar, subagentBarItem } = __m30;
 const { cancelQueueEdit, pruneCards, queueOpen, queueState, renderCard, renderQueueItem, saveQueueEdit } = __m31;
 const { ensureCommands, forkSessionAt, openModelPicker, openRecovery, reloadApp, workspaceOf } = __m28;
-const { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } = __m24;
+const { acpSend, acpSetMode, acpUploadAttachment, isAcpSession } = __m23;
 const { clearTerminalError, clearTerminalMessages, cleanupTerminalSession, isTerminalSession, refreshTerminalSession, retryLastTerminalMessage, sendTerminalMessage, setTerminalPermission, stopTerminalSession } = __m21;
 const { openTerminal } = __m22;
 const { loadMessages, refreshAll } = __m32;
@@ -13915,7 +14027,7 @@ const { setNetMode } = __m7;
 const { sheetIconSVG } = __m13;
 const { connPill, heatmap, heroBackHeader, miniBars } = __m11;
 const { alwaysDone, disablePush, enablePush, pushHeartbeat, pushStatus, setAlwaysDone } = __m16;
-const { setSpeechAuto, setSpeechHold, speechAutoOn, speechHoldOn, speechRecogCtor, speechSynthOK } = __m23;
+const { setSpeechAuto, setSpeechHold, speechAutoOn, speechHoldOn, speechRecogCtor, speechSynthOK } = __m24;
 const { openSchedule } = __m40;
 const { openConnectionSheet, openRecovery, openSkinSheet, openThemeSheet, openVersionCheck, reloadApp } = __m28;
 const { openSession } = __m32;
@@ -14683,7 +14795,8 @@ const { openFileDrawer } = __m15;
 const { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } = __m16;
 const { downloadHostFile, openHostPath } = __m20;
 const { loadTermAgents, newTerminal, openTerminal, termAgents, termToken } = __m22;
-const { cancelVoiceInput, primeSpeech, stopSpeak } = __m23;
+const { acpToken } = __m23;
+const { cancelVoiceInput, primeSpeech, stopSpeak } = __m24;
 const { paintProg } = __m25;
 const { loadStopSummary } = __m26;
 const { createWorkspaceAt, loadRoots, openNewSessionSheet, openStats, reloadApp } = __m28;
@@ -14699,13 +14812,17 @@ const { renderSchedule, renderScheduleDetail, renderScheduleNew } = __m43;
 const { openGit, renderGit } = __m44;
 const { consumePreviewResume, disposePreview, openPortPreview, renderPreview } = __m35;
 
+// 有 DSH 宿主凭据、远程终端 token、多模型 token，或用户主动选了「仅用远程终端」，
+// 都算登录态。终端 / 多模型不依赖 DSH 桌面端插件，插件关掉或凭据失效也要能继续用。
+const hasAnyAuth = () => Boolean(state.token || termToken() || acpToken() || state.guestMode);
+
 function render() {
   // 离开会话就收掉朗读/录音，别在列表页还有声音
   if (state.view !== 'session') { stopSpeak(); cancelVoiceInput(); }
   // 离开预览（切视图 / 被别处跳走）时把 iframe、监听器和 resume 标记一起拆掉
   if (state.view !== 'preview') disposePreview();
   root.replaceChildren();
-  if (!state.token) return renderPair();
+  if (!hasAnyAuth()) return renderPair();
   try {
     const wrap = el('div', { class:'app' });
     if (state.view === 'list') { ui.sessionId = null; renderList(wrap); }
@@ -14903,6 +15020,12 @@ if ('serviceWorker' in navigator) {
     const c = readListCache();
     if (c) state.sessions = c;
   }
+  // 没有 DSH 宿主凭据、但手上有终端 / 多模型 token：直接落到对应 Tab，
+  // 别让用户打开就停在「还没有会话」的空列表上。
+  if (!state.token && (termToken() || acpToken())) {
+    if (state.tab === 'all' || state.tab === 'archived') state.tab = termToken() ? 'terminal' : 'acp';
+    if (state.tab === 'terminal') loadTermAgents();
+  }
   render();
   installSwipeBack();
   installViewportSync();
@@ -14955,13 +15078,29 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-// 自动档下每分钟探一次：局域网恢复了就切回来，断了就回中转
+// 网络变化立即重探（800ms 防抖）：从 5G 切回家里的 Wi-Fi 时不用干等轮询。
+let netRecheckTimer = 0;
+function scheduleNetRecheck() {
+  if (!state.token || state.mode !== 'auto') return;
+  clearTimeout(netRecheckTimer);
+  netRecheckTimer = setTimeout(() => {
+    netRecheckTimer = 0;
+    if (!state.token || state.mode !== 'auto') return;
+    applyNetMode().catch(() => {});
+  }, 800);
+}
+window.addEventListener('online', scheduleNetRecheck);
+try { navigator.connection?.addEventListener?.('change', scheduleNetRecheck); } catch {}
 
+// 自动档每 30 秒探一次（仅前台）：断了就回中转；已经直连局域网时降到 60 秒一次轻量保活，
+// 不用把手机电量耗在无意义的探测上。
 setInterval(() => {
   if (!state.token || state.mode !== 'auto') return;
   if (document.visibilityState !== 'visible') return;
+  const info = state.netInfo || {};
+  if (info.channel === 'lan' && Date.now() - (info.at || 0) < 60000) return;
   applyNetMode().catch(() => {});
-}, 60000);
+}, 30000);
 })();
 </script>
 </body>
