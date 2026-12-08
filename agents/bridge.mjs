@@ -5,7 +5,7 @@ import http from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, copyFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join, basename } from "node:path";
+import { dirname, join, basename, resolve } from "node:path";
 import { homedir } from "node:os";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -455,6 +455,35 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "GET" && url.pathname === "/agents") {
       return send(res, 200, await run(["agent", "list"]), "text/plain; charset=utf-8");
+    }
+    if (req.method === "GET" && url.pathname === "/fs/listing") {
+      // 只读目录列表：DSH 桌面端插件关闭 / 凭据失效时，给 PWA 文件抽屉兜底。
+      // path 为空时用 bridge 自己的工作目录；最多返回 300 条（目录在前、按名称排序）。
+      const raw = (url.searchParams.get("path") || "").trim();
+      const resolvedDir = resolve(raw || process.cwd());
+      let dirents;
+      try {
+        dirents = readdirSync(resolvedDir, { withFileTypes: true });
+      } catch (e) {
+        return send(res, 400, JSON.stringify({ ok: false, error: String((e && e.message) || e) }));
+      }
+      const entries = [];
+      for (const d of dirents) {
+        const fullPath = join(resolvedDir, d.name);
+        let st;
+        try { st = statSync(fullPath); } catch { continue; }   // 权限/竞态/断链：读不到就过滤掉
+        const isDir = st.isDirectory();
+        if (!isDir && !st.isFile()) continue;                  // 管道、设备等特殊文件不展示
+        entries.push({ name: d.name, path: fullPath, isDir, size: isDir ? 0 : (st.size || 0) });
+      }
+      entries.sort((a, b) => (Number(b.isDir) - Number(a.isDir))
+        || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+      return send(res, 200, JSON.stringify({
+        ok: true,
+        path: resolvedDir,
+        parent: dirname(resolvedDir),
+        entries: entries.slice(0, 300),
+      }));
     }
     if (req.method === "GET" && url.pathname === "/pane") {
       const id = url.searchParams.get("id");

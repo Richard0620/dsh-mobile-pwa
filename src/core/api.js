@@ -1,6 +1,7 @@
 import { render } from './bus.js';
 import { LS } from './config.js';
 import { state } from './state.js';
+import { toast } from './toast.js';
 
 function apiUrl(path) {
   return state.apiBase ? state.apiBase.replace(/\/+$/, '') + path : path;
@@ -34,12 +35,34 @@ async function api(path, { method='GET', body, auth=true } = {}) {
       || (data && typeof data.message === 'string' ? data.message : '')
       || res.statusText || '请求失败';
     const code = (errObj && errObj.code) || res.status;
-    // 设备被吊销/凭据失效：直接回配对页，别让界面停在"还没有会话"这种误导性的空状态
-    if (auth && (res.status === 401 || code === 'device-revoked')) {
+    // 设备被吊销/凭据失效：清掉宿主 token。但终端 / 多模型有自己的凭据
+    //（bridge_token / acp token），不跟着 DSH 桌面端一起失效——只提示断开，
+    // 用户还停在终端页面就继续保持，别把人踢回配对页、也别打断正在跑的会话。
+    if (auth && state.token && (res.status === 401 || code === 'device-revoked')) {
+      let bridgeTok = '';
+      let acpTok = '';
+      try {
+        bridgeTok = localStorage.getItem('bridge_token') || '';
+        acpTok = localStorage.getItem('dsh.acp.token') || '';
+      } catch {}
+      const hasTermAuth = Boolean(state.termPane || state.guestMode || bridgeTok || acpTok);
       state.authError = `登录已失效（${errMsg}），请重新配对或用恢复链接登录`;
       state.token = ''; state.instanceId = '';
       try { localStorage.removeItem(LS.token); localStorage.removeItem(LS.inst); } catch {}
-      state.view = 'list'; render();
+      if (hasTermAuth) {
+        // 不在终端/多模型界面上时，落到仍然可用的那个 Tab；已经在终端页则原地不动。
+        const onTermSurface = !!state.termPane
+          || (state.view === 'list' && (state.tab === 'terminal' || state.tab === 'acp'))
+          || (state.view === 'session' && String(state.sessionId || '').startsWith('acp:'));
+        if (!onTermSurface) {
+          state.view = 'list';
+          state.tab = (bridgeTok || !acpTok) ? 'terminal' : 'acp';
+        }
+        toast('DSH 桌面插件已断开，终端/多模型仍可继续使用');
+        render();
+      } else {
+        state.view = 'list'; render();
+      }
     }
     const e = new Error(errMsg);
     e.code = code;

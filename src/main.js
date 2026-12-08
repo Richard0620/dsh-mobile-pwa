@@ -13,6 +13,7 @@ import { openFileDrawer } from './components/file-drawer.js';
 import { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } from './features/push.js';
 import { downloadHostFile, openHostPath } from './features/media.js';
 import { loadTermAgents, newTerminal, openTerminal, termAgents, termToken } from './features/terminal.js';
+import { acpToken } from './features/acp.js';
 import { cancelVoiceInput, primeSpeech, stopSpeak } from './features/voice.js';
 import { paintProg } from './features/steps.js';
 import { loadStopSummary } from './features/stop-summary.js';
@@ -29,13 +30,17 @@ import { renderSchedule, renderScheduleDetail, renderScheduleNew } from './views
 import { openGit, renderGit } from './views/git.js';
 import { consumePreviewResume, disposePreview, openPortPreview, renderPreview } from './features/preview.js';
 
+// 有 DSH 宿主凭据、远程终端 token、多模型 token，或用户主动选了「仅用远程终端」，
+// 都算登录态。终端 / 多模型不依赖 DSH 桌面端插件，插件关掉或凭据失效也要能继续用。
+const hasAnyAuth = () => Boolean(state.token || termToken() || acpToken() || state.guestMode);
+
 function render() {
   // 离开会话就收掉朗读/录音，别在列表页还有声音
   if (state.view !== 'session') { stopSpeak(); cancelVoiceInput(); }
   // 离开预览（切视图 / 被别处跳走）时把 iframe、监听器和 resume 标记一起拆掉
   if (state.view !== 'preview') disposePreview();
   root.replaceChildren();
-  if (!state.token) return renderPair();
+  if (!hasAnyAuth()) return renderPair();
   try {
     const wrap = el('div', { class:'app' });
     if (state.view === 'list') { ui.sessionId = null; renderList(wrap); }
@@ -233,6 +238,12 @@ if ('serviceWorker' in navigator) {
     const c = readListCache();
     if (c) state.sessions = c;
   }
+  // 没有 DSH 宿主凭据、但手上有终端 / 多模型 token：直接落到对应 Tab，
+  // 别让用户打开就停在「还没有会话」的空列表上。
+  if (!state.token && (termToken() || acpToken())) {
+    if (state.tab === 'all' || state.tab === 'archived') state.tab = termToken() ? 'terminal' : 'acp';
+    if (state.tab === 'terminal') loadTermAgents();
+  }
   render();
   installSwipeBack();
   installViewportSync();
@@ -285,12 +296,28 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-// 自动档下每分钟探一次：局域网恢复了就切回来，断了就回中转
+// 网络变化立即重探（800ms 防抖）：从 5G 切回家里的 Wi-Fi 时不用干等轮询。
+let netRecheckTimer = 0;
+function scheduleNetRecheck() {
+  if (!state.token || state.mode !== 'auto') return;
+  clearTimeout(netRecheckTimer);
+  netRecheckTimer = setTimeout(() => {
+    netRecheckTimer = 0;
+    if (!state.token || state.mode !== 'auto') return;
+    applyNetMode().catch(() => {});
+  }, 800);
+}
+window.addEventListener('online', scheduleNetRecheck);
+try { navigator.connection?.addEventListener?.('change', scheduleNetRecheck); } catch {}
 
+// 自动档每 30 秒探一次（仅前台）：断了就回中转；已经直连局域网时降到 60 秒一次轻量保活，
+// 不用把手机电量耗在无意义的探测上。
 setInterval(() => {
   if (!state.token || state.mode !== 'auto') return;
   if (document.visibilityState !== 'visible') return;
+  const info = state.netInfo || {};
+  if (info.channel === 'lan' && Date.now() - (info.at || 0) < 60000) return;
   applyNetMode().catch(() => {});
-}, 60000);
+}, 30000);
 
 export { render };

@@ -32,6 +32,7 @@ function renderPair() {
       localStorage.setItem(LS.inst, state.instanceId);
       state.view = 'list';
       state.authError = '';
+      state.guestMode = false;
       render();
       // 退登后同一页重登：v2 缓存层已复位，这里把库重新起起来（不 await，别挡首屏）
       if (CACHE_V2 && !idbState.ready) idbInit();
@@ -57,6 +58,7 @@ function renderPair() {
     localStorage.setItem(LS.token, state.token);
     if (state.instanceId) localStorage.setItem(LS.inst, state.instanceId);
     state.authError = '';
+    state.guestMode = false;
     state.view = 'list';
     render();
     // 恢复链接是「退登后同页重登」的主要路径：同样要把 v2 库重新起起来
@@ -72,6 +74,16 @@ function renderPair() {
     el('div', { style:'display:flex;gap:8px;align-items:stretch' },
       el('div', { style:'flex:1;min-width:0;display:flex' }, input), pasteBtn),
     btn, err, recHint, rec, recPaste, recBtn,
+    // 没有 DSH 桌面端也能用：直接进终端 Tab（还没填 bridge_token 时那里就是连接卡片）
+    el('div', { style:'text-align:center;margin-top:16px' },
+      el('button', { class:'btn', style:'width:auto;padding:0 16px;font-size:12.5px;color:var(--dim)',
+        onclick: () => {
+          state.guestMode = true;
+          state.view = 'list';
+          state.tab = 'terminal';
+          state.authError = '';
+          render();
+        } }, '仅用远程终端 / 多模型')),
     el('div', { style:'text-align:center;color:var(--dim);font-size:11.5px;opacity:.7;margin-top:10px',
       text:`版本 ${APP_VERSION}` }),
   ));

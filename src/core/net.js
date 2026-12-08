@@ -66,13 +66,18 @@ async function resolveNetMode() {
       : { base:'', channel:'relay', error:p.error };
   }
   const list = await lanCandidates();
-  let lastError = '';
-  for (const b of list) {
-    const p = await probeHealth(b);
-    if (p.ok) return { base: b, channel:'lan', ms:p.ms, instanceId:p.instanceId };
-    lastError = p.error;
+  // 并行竞速：所有候选同时探（各自 1.5s 超时），谁先健康响应就用谁，
+  // 而不是串行等前面几个超时，换 Wi-Fi 时能快很多。
+  const probed = await Promise.all(list.map((b) =>
+    probeHealth(b, 1500).then((p) => ({ base: b, ...p }))));
+  const reachable = probed.filter((p) => p.ok).sort((a, b) => (a.ms || 0) - (b.ms || 0));
+  if (reachable.length) {
+    const best = reachable[0];
+    return { base: best.base, channel:'lan', ms:best.ms, instanceId:best.instanceId };
   }
-  return { base:'', channel:'relay', error: list.length ? (lastError || '局域网不可达') : '没有局域网候选' };
+  // 全部不可达才回落到中转；带一个有意义的原因给连接状态胶囊提示。
+  const firstError = (probed.find((p) => p && p.error && !/^HTTP /.test(p.error)) || probed.find((p) => p && p.error) || {}).error || '';
+  return { base:'', channel:'relay', error: list.length ? (firstError || '局域网不可达') : '没有局域网候选' };
 }
 
 // 换道：关掉旧的长连接 → 用新基址重连并刷新数据。启动阶段由启动流程自己拉，不在这里重来。
