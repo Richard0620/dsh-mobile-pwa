@@ -1371,7 +1371,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v269';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v271';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -2465,11 +2465,56 @@ async function lanCandidates() {
 }
 
 
+const ENSURE_COOLDOWN_MS = 60000;
+let lastEnsureAt = 0;
+
+function _resetLanEnsureCooldown() { lastEnsureAt = 0; }
+
+async function ensureHostLan(timeout = 8000) {
+  let tk = '';
+  try { tk = localStorage.getItem('bridge_token') || ''; } catch {}
+  if (!tk) return null;
+  const now = Date.now();
+  if (now - lastEnsureAt < ENSURE_COOLDOWN_MS) return null;
+  lastEnsureAt = now;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeout);
+  try {
+    const r = await fetch('/agents/lan/ensure', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + tk },
+      cache: 'no-store',
+      signal: ctl.signal,
+    });
+    if (!r.ok) return null;
+    const j = await r.json().catch(() => null);
+    return (j && j.ok) ? j : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeCandidates(list) {
+  const probed = await Promise.all(list.map((b) =>
+    probeHealth(b, 1500).then((p) => ({ base: b, ...p }))));
+  const reachable = probed.filter((p) => p.ok).sort((a, b) => (a.ms || 0) - (b.ms || 0));
+  const firstError = (probed.find((p) => p && p.error && !/^HTTP /.test(p.error)) || probed.find((p) => p && p.error) || {}).error || '';
+  return { best: reachable[0] || null, firstError };
+}
+
 async function resolveNetMode() {
   if (state.mode === 'relay') return { base:'', channel:'relay' };
   if (state.mode === 'lan') {
     if (!state.lanBase) return { base:'', channel:'relay', error:'还没填局域网地址' };
-    const p = await probeHealth(state.lanBase);
+    let p = await probeHealth(state.lanBase);
+    if (!p.ok) {
+      const ensured = await ensureHostLan();
+      if (ensured && ensured.listening && ensured.refreshed) {
+        p = await probeHealth(state.lanBase);
+      }
+    }
     return p.ok
       ? { base: state.lanBase, channel:'lan', ms:p.ms, instanceId:p.instanceId }
       : { base:'', channel:'relay', error:p.error };
@@ -2477,16 +2522,27 @@ async function resolveNetMode() {
   const list = await lanCandidates();
   // 并行竞速：所有候选同时探（各自 1.5s 超时），谁先健康响应就用谁，
   // 而不是串行等前面几个超时，换 Wi-Fi 时能快很多。
-  const probed = await Promise.all(list.map((b) =>
-    probeHealth(b, 1500).then((p) => ({ base: b, ...p }))));
-  const reachable = probed.filter((p) => p.ok).sort((a, b) => (a.ms || 0) - (b.ms || 0));
-  if (reachable.length) {
-    const best = reachable[0];
-    return { base: best.base, channel:'lan', ms:best.ms, instanceId:best.instanceId };
+  const first = await probeCandidates(list);
+  if (first.best) {
+    return { base: first.best.base, channel:'lan', ms:first.best.ms, instanceId:first.best.instanceId };
+  }
+  // 全部不可达时尝试经由 /agents/lan/ensure 唤醒本机局域网服务（无 bridge_token 或冷却期内跳过）。
+  const ensured = await ensureHostLan();
+  if (ensured && ensured.listening) {
+    const port = String(ensured.port || state.lanPort || '8443');
+    const extra = (ensured.ips || [])
+      .map((ip) => `https://${ip.includes(':') ? '[' + ip + ']' : ip}:${port}`)
+      .filter((u) => !list.includes(u));
+    // 本机 8443 本来就活着且没有新 IP 时，说明手机不在同一局域网，跳过二次探测直接回落中转。
+    if (ensured.refreshed || extra.length > 0) {
+      const retry = await probeCandidates([...new Set([...extra, ...list])]);
+      if (retry.best) {
+        return { base: retry.best.base, channel:'lan', ms:retry.best.ms, instanceId:retry.best.instanceId };
+      }
+    }
   }
   // 全部不可达才回落到中转；带一个有意义的原因给连接状态胶囊提示。
-  const firstError = (probed.find((p) => p && p.error && !/^HTTP /.test(p.error)) || probed.find((p) => p && p.error) || {}).error || '';
-  return { base:'', channel:'relay', error: list.length ? (firstError || '局域网不可达') : '没有局域网候选' };
+  return { base:'', channel:'relay', error: list.length ? (first.firstError || '局域网不可达') : '没有局域网候选' };
 }
 
 // 换道：关掉旧的长连接 → 用新基址重连并刷新数据。启动阶段由启动流程自己拉，不在这里重来。
@@ -2526,7 +2582,7 @@ function setNetMode(mode, lanBase) {
 }
 
 // ---------------------------------------------------------------- API
-return { applyNetMode, setNetMode };
+return { _resetLanEnsureCooldown, applyNetMode, ensureHostLan, resolveNetMode, setNetMode };
 })();
 
 // === src/core/badge.js ===
