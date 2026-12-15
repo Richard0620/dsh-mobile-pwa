@@ -2,11 +2,12 @@
 // Phase-2 lab: read panes + send input, plus a small built-in UI.
 // Binds 127.0.0.1 only. Bearer token (header or ?token=) except / and /health.
 import http from "node:http";
+import net from "node:net";
 import { execFile, spawn } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, copyFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, basename, resolve } from "node:path";
-import { homedir } from "node:os";
+import { homedir, networkInterfaces } from "node:os";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HERDR = process.env.HERDR_BIN || join(process.env.LOCALAPPDATA || "", "Programs", "herdr", "herdr.exe");
@@ -423,6 +424,92 @@ function send(res, code, body, type = "application/json; charset=utf-8") {
   res.end(buf);
 }
 
+const LAN_PORT = Number(process.env.LAN_PORT || 8443);
+const LAN_REFRESH_SCRIPT = resolve(HERE, "..", "lan-refresh.ps1");
+const LAN_IPS_FILE = join(process.env.LOCALAPPDATA || "", "agents-bridge", "lan-ips.txt");
+let lanEnsureInFlight = null;
+let lanEnsureLast = { at: 0, result: null };
+
+function getLocalLanIps() {
+  const ips = new Set();
+  const nets = networkInterfaces();
+  for (const list of Object.values(nets)) {
+    for (const info of list || []) {
+      if (info.family !== "IPv4" || info.internal) continue;
+      if (/^(127\.|169\.254\.|198\.1[89]\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(info.address)) continue;
+      ips.add(info.address);
+    }
+  }
+  return [...ips].sort();
+}
+
+function probeLocalPort(port, timeout = 500) {
+  return new Promise((resolvePort) => {
+    const sock = net.connect({ host: "127.0.0.1", port });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      resolvePort(ok);
+    };
+    sock.setTimeout(timeout);
+    sock.once("connect", () => finish(true));
+    sock.once("timeout", () => finish(false));
+    sock.once("error", () => finish(false));
+  });
+}
+
+async function ensureLanServer() {
+  const ips = getLocalLanIps();
+  const key = ips.join(",");
+  let prev = "";
+  try { prev = readFileSync(LAN_IPS_FILE, "utf8").trim(); } catch {}
+  const listening = await probeLocalPort(LAN_PORT);
+  if (listening && key && key === prev) {
+    return { ok: true, listening: true, refreshed: false, ips, port: LAN_PORT };
+  }
+  if (lanEnsureInFlight) return lanEnsureInFlight;
+  if (Date.now() - lanEnsureLast.at < 15000 && lanEnsureLast.result) {
+    return { ...lanEnsureLast.result, cached: true };
+  }
+  if (!existsSync(LAN_REFRESH_SCRIPT)) {
+    return { ok: false, listening, refreshed: false, ips, port: LAN_PORT, error: "lan-refresh.ps1 not found" };
+  }
+  lanEnsureInFlight = (async () => {
+    try {
+      await new Promise((resolveExec, rejectExec) => {
+        execFile(
+          "powershell.exe",
+          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", LAN_REFRESH_SCRIPT],
+          { timeout: 25000, windowsHide: true },
+          (err, _out, errOut) => {
+            if (err) rejectExec(new Error((errOut && errOut.trim()) || err.message));
+            else resolveExec();
+          }
+        );
+      });
+      let up = false;
+      for (let i = 0; i < 5; i++) {
+        up = await probeLocalPort(LAN_PORT);
+        if (up) break;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      const res = { ok: true, listening: up, refreshed: true, ips: getLocalLanIps(), port: LAN_PORT };
+      lanEnsureLast = { at: Date.now(), result: res };
+      return res;
+    } catch (e) {
+      const up = await probeLocalPort(LAN_PORT);
+      const res = { ok: false, listening: up, refreshed: false, ips, port: LAN_PORT, error: String((e && e.message) || e) };
+      lanEnsureLast = { at: Date.now(), result: res };
+      return res;
+    } finally {
+      lanEnsureInFlight = null;
+    }
+  })();
+  return lanEnsureInFlight;
+}
+
 function unauthorized(req, url) {
   if (!TOKEN) return false;
   const h = req.headers["authorization"] || "";
@@ -446,6 +533,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (unauthorized(req, url)) {
       return send(res, 401, JSON.stringify({ error: "unauthorized" }));
+    }
+    if (req.method === "POST" && url.pathname === "/lan/ensure") {
+      return send(res, 200, JSON.stringify(await ensureLanServer()));
     }
     if (req.method === "GET" && url.pathname === "/snapshot") {
       return send(res, 200, await run(["api", "snapshot"]));
