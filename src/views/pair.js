@@ -5,6 +5,7 @@ import { state, uuid } from '../core/state.js';
 import { el, pasteInto, root } from '../core/dom.js';
 import { idbInit, idbState } from '../core/cache.js';
 import { api, friendlyAuthError } from '../core/api.js';
+import { applyNetMode } from '../core/net.js';
 import { refreshAll } from '../features/sync.js';
 
 function renderPair() {
@@ -37,6 +38,7 @@ function renderPair() {
       // 退登后同一页重登：v2 缓存层已复位，这里把库重新起起来（不 await，别挡首屏）
       if (CACHE_V2 && !idbState.ready) idbInit();
       refreshAll();
+      applyNetMode({ silent: true }).catch(() => {});
     } catch (e) {
       err.textContent = friendlyAuthError(e, 'pair');
       btn.textContent = '连接'; btn.disabled = false;
@@ -64,6 +66,7 @@ function renderPair() {
     // 恢复链接是「退登后同页重登」的主要路径：同样要把 v2 库重新起起来
     if (CACHE_V2 && !idbState.ready) idbInit();
     refreshAll();
+    applyNetMode({ silent: true }).catch(() => {});
   }}, '用链接登录');
 
   root.append(el('div', { class:'pair' },

@@ -109,13 +109,17 @@ function cleanHeaders(headers) {
 // ---------------------------------------------------------------- 反代
 // 上游始终是明文 http：插件只在本机 18787 上开 HTTP，TLS 由这一层终结。
 function proxy(req, res) {
+  const upHeaders = { ...cleanHeaders(req.headers), host: `${UP_HOST}:${UP_PORT}` };
+  // CORS 已在入口 applyCors 校验并写回响应头；剥掉外部 Origin/Referer，避免上游 dsh-desktop-host 把跨源直连当 CSRF 拒成 403
+  delete upHeaders.origin;
+  delete upHeaders.referer;
   const up = http.request(
     {
       host: UP_HOST,
       port: UP_PORT,
       method: req.method,
       path: req.url,
-      headers: { ...cleanHeaders(req.headers), host: `${UP_HOST}:${UP_PORT}` },
+      headers: upHeaders,
     },
     (upRes) => {
       if (res.headersSent) { upRes.destroy(); return; }

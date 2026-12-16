@@ -10,6 +10,7 @@
 
 | 版本 | 日期 | 会话 | 改动摘要 | 影响面 | 验证方式 |
 |---|---|---|---|---|---|
+| v275 | 2026-12-16 | main | 修复保留终端 Token 时无法进入 DSH 配对页的死锁：顶部未配对胶囊与设置页新增配对入口，配对后立即探测局域网直连，lan-server 反代剥离外部 Origin 防 403 | 全员 | node scripts/preflight.mjs 通过；单测通过 |
 | v273 | 2026-12-16 | main | 兼容新版 DSH 桌面端：局域网探活在 /api/mobile/v1/health 返回 401 时自动回退 /healthz，修复局域网直连无法切入的问题 | 全员 | node scripts/preflight.mjs 通过；net-ensure.test.mjs 7/7 通过 |
 | v271 | 2026-12-15 | main | 打开 PWA 或回到前台时若局域网直连不可达，自动经由本机 bridge 拉起局域网服务并重签证书后复探切入直连 | 全员（已配 bridge_token 时生效，其余无感知） | node scripts/preflight.mjs 通过；net-ensure.test.mjs 5/5 通过 |
 | v261 | 2026-11-29 | main | 统一 ACP 多模型接入（Antigravity / DSH ACP）、新会话厂商→模型→强度三步选择、DeepSeek 余额与 Gemini/Claude 5h/周限额进度条卡片 | 全员（原 DSH 会话不受影响） | 预览 /preview/acp/ 真机验收通过；26 项单测通过 |
