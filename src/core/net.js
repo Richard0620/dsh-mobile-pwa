@@ -9,7 +9,15 @@ async function probeHealth(base, timeout = 1500) {
   const timer = setTimeout(() => ctl.abort(), timeout);
   const t0 = performance.now();
   try {
-    const r = await fetch(base.replace(/\/+$/, '') + '/api/mobile/v1/health', { cache:'no-store', signal: ctl.signal });
+    const url = base.replace(/\/+$/, '');
+    const r = await fetch(url + '/api/mobile/v1/health', { cache:'no-store', signal: ctl.signal });
+    if (r.status === 401) {
+      const r2 = await fetch(url + '/healthz', { cache:'no-store', signal: ctl.signal });
+      if (r2.ok && (await r2.text()).trim() === 'ok') {
+        return { ok: true, ms: Math.round(performance.now() - t0), instanceId: state.instanceId || '' };
+      }
+      return { ok: false, error: 'HTTP 401' };
+    }
     if (!r.ok) return { ok: false, error: `HTTP ${r.status}` };
     const j = await r.json().catch(() => null);
     if (!j || j.ok !== true) return { ok: false, error: '不是插件健康响应' };

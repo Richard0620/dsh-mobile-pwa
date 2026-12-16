@@ -136,6 +136,67 @@ test('resolveNetMode short-circuits second probe when host LAN was already liste
   }
 });
 
+test('resolveNetMode falls back to /healthz on health 401 and resolves LAN', async () => {
+  const env = setupEnv({ bridgeToken: 'tok_bridge' });
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    calls.push(u);
+    if (u.includes('/api/mobile/v1/connection-info')) {
+      return new Response(JSON.stringify({ lanCandidates: ['http://192.168.71.210:18787'] }), { status: 200 });
+    }
+    if (u === 'https://192.168.71.210:8443/api/mobile/v1/health') {
+      return new Response('Unauthorized', { status: 401 });
+    }
+    if (u === 'https://192.168.71.210:8443/healthz') {
+      return new Response('ok', { status: 200 });
+    }
+    throw new Error('unexpected fetch: ' + u);
+  };
+  try {
+    const { resolveNetMode, _resetLanEnsureCooldown } = await import(`../src/core/net.js?t=${Date.now()}_6`);
+    _resetLanEnsureCooldown();
+    const res = await resolveNetMode();
+    assert.equal(res.channel, 'lan');
+    assert.equal(res.base, 'https://192.168.71.210:8443');
+    assert.equal(calls.includes('https://192.168.71.210:8443/healthz'), true);
+    assert.equal(calls.some((u) => u.includes('/agents/lan/ensure')), false);
+  } finally {
+    env.restore();
+  }
+});
+
+test('resolveNetMode falls back to relay when health is 401 and /healthz is 502', async () => {
+  const env = setupEnv({ bridgeToken: 'tok_bridge' });
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    calls.push(u);
+    if (u.includes('/api/mobile/v1/connection-info')) {
+      return new Response(JSON.stringify({ lanCandidates: ['http://192.168.71.210:18787'] }), { status: 200 });
+    }
+    if (u === '/agents/lan/ensure') {
+      return new Response(JSON.stringify({ ok: true, listening: false, refreshed: false, ips: ['192.168.71.210'], port: 8443 }), { status: 200 });
+    }
+    if (u === 'https://192.168.71.210:8443/api/mobile/v1/health') {
+      return new Response('Unauthorized', { status: 401 });
+    }
+    if (u === 'https://192.168.71.210:8443/healthz') {
+      return new Response('Bad Gateway', { status: 502 });
+    }
+    throw new Error('unexpected fetch: ' + u);
+  };
+  try {
+    const { resolveNetMode, _resetLanEnsureCooldown } = await import(`../src/core/net.js?t=${Date.now()}_7`);
+    _resetLanEnsureCooldown();
+    const res = await resolveNetMode();
+    assert.equal(res.channel, 'relay');
+    assert.equal(calls.includes('https://192.168.71.210:8443/healthz'), true);
+  } finally {
+    env.restore();
+  }
+});
+
 test('resolveNetMode respects 60s cooldown for /agents/lan/ensure across consecutive failures', async () => {
   const env = setupEnv({ bridgeToken: 'tok_bridge' });
   let ensureCount = 0;
