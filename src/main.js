@@ -40,7 +40,7 @@ function render() {
   // 离开预览（切视图 / 被别处跳走）时把 iframe、监听器和 resume 标记一起拆掉
   if (state.view !== 'preview') disposePreview();
   root.replaceChildren();
-  if (!hasAnyAuth()) return renderPair();
+  if (!hasAnyAuth() || state.view === 'pair') return renderPair();
   try {
     const wrap = el('div', { class:'app' });
     if (state.view === 'list') { ui.sessionId = null; renderList(wrap); }

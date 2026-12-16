@@ -46,19 +46,27 @@ function openConnectionSettings() {
 function connPill({ interactive = true } = {}) {
   const info = state.netInfo || {};
   const ch = info.channel;
-  const label = ch === 'lan' ? '直连' : ch ? '中转' : '连接中';
-  const cls = ch === 'lan' ? 'direct' : ch ? 'relay' : 'unknown';
-  const ms = Number(info.ms) || 0;
+  const paired = Boolean(state.token);
+  const label = !paired ? '未配对' : ch === 'lan' ? '直连' : ch ? '中转' : '连接中';
+  const cls = !paired ? 'unknown' : ch === 'lan' ? 'direct' : ch ? 'relay' : 'unknown';
+  const ms = paired ? (Number(info.ms) || 0) : 0;
+  const title = !paired ? '未配对 DSH 桌面端，点击输入配对码'
+    : ch ? `当前${label}${ms ? ' · ' + ms + 'ms' : ''}，点击查看连接设置` : '正在探测连接';
+  const aria = !paired ? '未配对 DSH 桌面端，点击输入配对码'
+    : ch ? `当前${label}${ms ? '，' + ms + ' 毫秒' : ''}` : '正在探测连接';
   const props = {
     class: `connpill ${cls}${interactive ? '' : ' static'}`,
-    title: ch ? `当前${label}${ms ? ' · ' + ms + 'ms' : ''}，点击查看连接设置` : '正在探测连接',
-    'aria-label': ch ? `当前${label}${ms ? '，' + ms + ' 毫秒' : ''}` : '正在探测连接',
+    title,
+    'aria-label': aria,
   };
-  if (interactive) { props.type = 'button'; props.onclick = openConnectionSettings; }
+  if (interactive) {
+    props.type = 'button';
+    props.onclick = paired ? openConnectionSettings : () => { state.view = 'pair'; render(); };
+  }
   return el(interactive ? 'button' : 'span', props,
     el('i', { class:'dot' }),
     el('b', { text: label }),
-    ms ? el('span', { class:'ms', text: ms + 'ms' }) : (ch ? el('span', { class:'ms', text:'—' }) : null));
+    ms ? el('span', { class:'ms', text: ms + 'ms' }) : (paired && ch ? el('span', { class:'ms', text:'—' }) : null));
 }
 
 

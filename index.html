@@ -1371,7 +1371,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v273';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v275';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -3082,19 +3082,27 @@ function openConnectionSettings() {
 function connPill({ interactive = true } = {}) {
   const info = state.netInfo || {};
   const ch = info.channel;
-  const label = ch === 'lan' ? '直连' : ch ? '中转' : '连接中';
-  const cls = ch === 'lan' ? 'direct' : ch ? 'relay' : 'unknown';
-  const ms = Number(info.ms) || 0;
+  const paired = Boolean(state.token);
+  const label = !paired ? '未配对' : ch === 'lan' ? '直连' : ch ? '中转' : '连接中';
+  const cls = !paired ? 'unknown' : ch === 'lan' ? 'direct' : ch ? 'relay' : 'unknown';
+  const ms = paired ? (Number(info.ms) || 0) : 0;
+  const title = !paired ? '未配对 DSH 桌面端，点击输入配对码'
+    : ch ? `当前${label}${ms ? ' · ' + ms + 'ms' : ''}，点击查看连接设置` : '正在探测连接';
+  const aria = !paired ? '未配对 DSH 桌面端，点击输入配对码'
+    : ch ? `当前${label}${ms ? '，' + ms + ' 毫秒' : ''}` : '正在探测连接';
   const props = {
     class: `connpill ${cls}${interactive ? '' : ' static'}`,
-    title: ch ? `当前${label}${ms ? ' · ' + ms + 'ms' : ''}，点击查看连接设置` : '正在探测连接',
-    'aria-label': ch ? `当前${label}${ms ? '，' + ms + ' 毫秒' : ''}` : '正在探测连接',
+    title,
+    'aria-label': aria,
   };
-  if (interactive) { props.type = 'button'; props.onclick = openConnectionSettings; }
+  if (interactive) {
+    props.type = 'button';
+    props.onclick = paired ? openConnectionSettings : () => { state.view = 'pair'; render(); };
+  }
   return el(interactive ? 'button' : 'span', props,
     el('i', { class:'dot' }),
     el('b', { text: label }),
-    ms ? el('span', { class:'ms', text: ms + 'ms' }) : (ch ? el('span', { class:'ms', text:'—' }) : null));
+    ms ? el('span', { class:'ms', text: ms + 'ms' }) : (paired && ch ? el('span', { class:'ms', text:'—' }) : null));
 }
 
 
@@ -9585,6 +9593,7 @@ const { state, uuid } = __m2;
 const { el, pasteInto, root } = __m3;
 const { idbInit, idbState } = __m5;
 const { api, friendlyAuthError } = __m6;
+const { applyNetMode } = __m7;
 const { refreshAll } = __m32;
 
 function renderPair() {
@@ -9617,6 +9626,7 @@ function renderPair() {
       // 退登后同一页重登：v2 缓存层已复位，这里把库重新起起来（不 await，别挡首屏）
       if (CACHE_V2 && !idbState.ready) idbInit();
       refreshAll();
+      applyNetMode({ silent: true }).catch(() => {});
     } catch (e) {
       err.textContent = friendlyAuthError(e, 'pair');
       btn.textContent = '连接'; btn.disabled = false;
@@ -9644,6 +9654,7 @@ function renderPair() {
     // 恢复链接是「退登后同页重登」的主要路径：同样要把 v2 库重新起起来
     if (CACHE_V2 && !idbState.ready) idbInit();
     refreshAll();
+    applyNetMode({ silent: true }).catch(() => {});
   }}, '用链接登录');
 
   root.append(el('div', { class:'pair' },
@@ -14442,6 +14453,9 @@ function renderSettings(wrap) {
     row('关于', '版本、设备、缓存', APP_VERSION, () => { state.view = 'sub'; state.subPage = 'about'; render(); }),
     row('已配对设备', '在电脑端可移除', facts.devices == null ? '' : facts.devices + ' 台', null),
     row('重新加载', '清掉页面状态重新进入', '', reloadApp),
+    row(!state.token ? '配对 DSH 桌面端' : '重新配对 DSH',
+      !state.token ? '输入电脑端 6 位配对码连接' : '换配对码或恢复链接登录',
+      '', () => { state.view = 'pair'; render(); }),
     row('退出登录', '清除本机凭据', '', () => { clearLocalCaches(); state.token = ''; state.view = 'list'; render(); }),
   ]));
   wrap.append(main);
@@ -14886,7 +14900,7 @@ function render() {
   // 离开预览（切视图 / 被别处跳走）时把 iframe、监听器和 resume 标记一起拆掉
   if (state.view !== 'preview') disposePreview();
   root.replaceChildren();
-  if (!hasAnyAuth()) return renderPair();
+  if (!hasAnyAuth() || state.view === 'pair') return renderPair();
   try {
     const wrap = el('div', { class:'app' });
     if (state.view === 'list') { ui.sessionId = null; renderList(wrap); }

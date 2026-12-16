@@ -361,6 +361,9 @@ function renderSettings(wrap) {
     row('关于', '版本、设备、缓存', APP_VERSION, () => { state.view = 'sub'; state.subPage = 'about'; render(); }),
     row('已配对设备', '在电脑端可移除', facts.devices == null ? '' : facts.devices + ' 台', null),
     row('重新加载', '清掉页面状态重新进入', '', reloadApp),
+    row(!state.token ? '配对 DSH 桌面端' : '重新配对 DSH',
+      !state.token ? '输入电脑端 6 位配对码连接' : '换配对码或恢复链接登录',
+      '', () => { state.view = 'pair'; render(); }),
     row('退出登录', '清除本机凭据', '', () => { clearLocalCaches(); state.token = ''; state.view = 'list'; render(); }),
   ]));
   wrap.append(main);
