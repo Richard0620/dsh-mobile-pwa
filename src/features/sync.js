@@ -14,6 +14,16 @@ import { acpOpenStream, acpToken, isAcpSession, loadAcpSessionData, loadAcpTasks
 import { loadModel } from './session-actions.js';
 import { cleanupTerminalSession } from './terminal-session.js';
 
+function filterDesktopSessions(sessions, workspaces) {
+  const nonSubagents = (sessions || []).filter(s => !(s && (s.origin === 'subagent' || s.parentSessionId)));
+  const knownIds = new Set();
+  for (const w of (workspaces || [])) {
+    for (const id of (w?.sessionIds || [])) knownIds.add(id);
+  }
+  if (knownIds.size > 0) return nonSubagents.filter(s => knownIds.has(s.sessionId));
+  return nonSubagents;
+}
+
 async function refreshAll(force=false) {
   const tok = state.token;
   try {
@@ -22,8 +32,8 @@ async function refreshAll(force=false) {
       api('/api/mobile/v1/workspaces').catch(() => ({ items: [] })),
     ]);
     if (state.token !== tok) return;   // 退登/换账号后回来的旧响应：别写进新账号的列表和缓存
-    state.sessions = s.items || [];
     state.workspaces = w.items || [];
+    state.sessions = filterDesktopSessions(s.items || [], state.workspaces);
     saveListCache(state.sessions);
     if (acpToken()) loadAcpTasks().then(() => { if (state.view === 'list') render(); }).catch(() => {});
     // 设备流里记下的「别的会话待处理」：强制刷新拿到的最新列表说没有了就撤掉
@@ -358,4 +368,4 @@ function subscribeDevice() {
 
 // ---------------------------------------------------------------- 启动
 
-export { loadMessages, onFrame, openSession, refreshAll, subscribeDevice, subscribeSession };
+export { filterDesktopSessions, loadMessages, onFrame, openSession, refreshAll, subscribeDevice, subscribeSession };

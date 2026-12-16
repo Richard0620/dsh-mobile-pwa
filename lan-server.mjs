@@ -110,9 +110,10 @@ function cleanHeaders(headers) {
 // 上游始终是明文 http：插件只在本机 18787 上开 HTTP，TLS 由这一层终结。
 function proxy(req, res) {
   const upHeaders = { ...cleanHeaders(req.headers), host: `${UP_HOST}:${UP_PORT}` };
-  // CORS 已在入口 applyCors 校验并写回响应头；剥掉外部 Origin/Referer，避免上游 dsh-desktop-host 把跨源直连当 CSRF 拒成 403
-  delete upHeaders.origin;
-  delete upHeaders.referer;
+  // CORS 已在入口 applyCors 校验并写回响应头；剥掉跨源头（含 iOS Safari 的 Sec-Fetch-*），避免上游 dsh-desktop-host 把跨源直连当 CSRF 拒成 403
+  for (const h of ['origin', 'referer', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user']) {
+    delete upHeaders[h];
+  }
   const up = http.request(
     {
       host: UP_HOST,
