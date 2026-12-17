@@ -2,7 +2,7 @@
 
 > **所有会话、子代理都只改这一份。** 开工前先读；完成一项或发版后立刻更新状态，不要另建清单，也不要只把进度写在聊天里。
 >
-> 最后更新：2026-12-07 · 线上 **v267 / sw v268**（v265 终端会话统一 Chat 视图 + v267 F14/F6/F7/F9/B4/B7/B8 + 冒烟脚本）
+> 最后更新：2026-12-17 · 线上 **v277 / sw v278**（v271 局域网自动唤醒 + v273 `/healthz` 兜底 + v275 未配对入口与 Origin 剥离 + v277 桌面端工作区会话对齐 + PR #79 后端安全/稳定性加固 + `docs/TROUBLESHOOTING.md`）
 > 本轮新增：用无头浏览器（agent-browser，不碰鼠标）在 430×932 / 320×672、明暗两套主题下走查全站，新增 1.4、2.28–2.34 与 P3 一条；截图在 `_screenshots/qa-20261122/`
 > 代码主目录：`D:\Vibe\PWA\pwa`（`main`，主会话负责合并与部署）；**`index.html` 已是构建产物**，改前端要动 `src/` 再 `node scripts/build.mjs`
 
@@ -23,6 +23,7 @@
 | 提交 | 一个功能一个 commit；提交信息带版本号（如 `feat: xxx（v83）`），并行分支不带号 |
 | 发版验收 | **小 bug（文案/样式/图标/单点交互修复）不必等验收，改完本地验过就直接 PR→合并→部署**；**功能改造、交互重构、新页面**必须先给用户验收（截图或对比），同意后才发 |
 | **preview 先过独立验证**（2026-11-25 新规） | 上 preview 后**不得直接交给用户**：先由独立子代理在**模拟 iPhone**（390×844 / 430×932、触摸、安全区、键盘态、两套皮肤）跑完验证，报告写 `docs/verify/<项>-preview/`，PASS 后（或 FAIL 修完重验后）才交给用户真机点验。详见 `AGENT-RULES.md` 同名章节 |
+| **后端交叉只读二审**（2026-12-17 新规） | 凡涉及后端服务（`push/`、`lan-server.mjs`、`agents/`、`preview-bundle/`、`patches/`）的鉴权、反代、隧道、守护脚本改动，按模型盲区互补分工：**Codex (`sol`/`sol-medium`)** 负责协议边界/安全模型/并发状态机，**DSH** 负责工程落地/Windows 守护脚本/插件补丁锚点（文件互斥可并行）；写完固定加一步 1 分钟交叉只读 Review，将安全与死锁隐患拦在合并前 |
 
 ### 0.5 在办事项台账（**新会话先读这一节**）
 
@@ -40,6 +41,9 @@
 | **终端会话统一 Chat 视图** | `src/features/terminal-session.js`、`src/features/terminal.js`、`src/views/session.js`、`agents/bridge.mjs` | ✅ 已上线 v265 / sw v266（PR #71）+ v267 补齐 B4/B7/B8 与 `agents/start.ps1` 隧道防撞修复 | 本机 `agents/bridge.mjs` 重启切换至 `pwa` 主目录后 `/dsh/permission` 与 `?view=term` 即刻生效 |
 | **preview 工具（已入库）** | `preview/deploy-preview.ps1`、`preview/README.md` | 2026-11-29 从 `feature/preview-env` 摘进 main，该分支已删 | 以后发预览：`powershell -File preview/deploy-preview.ps1 -Branch <b> -Repo <worktree> -Slug <s>` |
 | **验证截图归档** | 本地 `D:\Vibe\PWA\_screenshots\archive-20261129\`（**不入库**） | 238 张 `docs/**/*.png` 已从 git 与工作区移除（40MB），`.gitignore` 已加规则 | 以后只提交 `REPORT.md`；截图留在本地目录并在报告里写路径 |
+| **局域网直连自动唤醒 + 桌面端会话对齐** | `agents/bridge.mjs`、`src/core/net.js`、`src/features/sync.js`、`src/components/chrome.js`、`src/views/{pair,settings}.js`、`lan-server.mjs` | ✅ 已上线 **v277 / sw v278**（PR #74/#75/#76/#77）：`POST /agents/lan/ensure` 自动拉起 + `401→/healthz` 兜底 + 未配对入口 + `lan-server` 剥离 `Origin`/`Sec-Fetch-*` + `filterDesktopSessions()` 与桌面端 `workspaces[].sessionIds` 对齐 + `headless` profile 隔离至 `sessions-headless` | 无（本机 `Startup\lan-watch.lnk` 与 `agents-bridge.lnk` 开机自启） |
+| **后端安全与稳定性加固（Batch 1+2）** | `push/server.mjs`、`lan-server.mjs`、`agents/{bridge.mjs,start.ps1,tunnel.ps1}`、`patches/*`、`tests/backend-hardening.test.mjs`、`docs/TROUBLESHOOTING.md` | ✅ 已合入 `main`（PR #78/#79，`0d793ea`），`us-la` `dsh-push.service` 与本机 `lan-server` 已同步验证（12/12 单测 PASS）：Push/Bridge 缺密钥 fail-closed、`/push/active` 鉴权与 `null` 防崩、DSH 队列防死锁与杀进程树、`lan-server` 拒非白名单 `Origin` 与修 `upgrade` 握手、`guarded.js` Web PWA 补丁纳入 `patches/` | 本机 `agents/bridge.mjs` 下次重启自动生效；`dsh-mobile-plugin 0.5.194` 已移除旧 `lib/mobile/push-notify.js`，原生 WebPush 补丁如需恢复再单独适配 |
+| **端口预览独立子域名隔离（Batch 3）** | `preview-bundle/index.js`、`src/features/preview.js`、VPS Caddy | 🟡 暂缓（2026-12-17 用户确认只预览本机可信项目，暂不折腾） | 未来若需预览第三方不可信页面时，配独立子域名（如 `preview.easymana.online`）DNS + Caddy 证书实现源隔离 |
 
 ### 0.6 当前 worktree（2026-11-29 清理后）
 
