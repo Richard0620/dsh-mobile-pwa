@@ -523,8 +523,9 @@ function openModelPicker() {
   const isAcp = isAcpSession(state.sessionId);
   const sess = isAcp ? (state.acpSessions || []).find(x => x.sessionId === state.sessionId) : null;
   const isDsh = (sess && sess.acpAgentId === 'dsh') || groups.some(g => (g.models || []).some(m => /^deepseek/i.test(m.name || m.id || '')));
+  const isCodex = sess && sess.acpAgentId === 'codex';
   const headerNode = isAcp
-    ? buildQuotaCard(isDsh ? 'dsh' : 'agy')
+    ? buildQuotaCard(isDsh ? 'dsh' : isCodex ? 'codex' : 'agy')
     : (state.quota && state.quota.deepseek && state.quota.deepseek.ok ? buildQuotaCard('dsh') : null);
   const items = [];
   for (const g of groups) {

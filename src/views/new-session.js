@@ -87,9 +87,11 @@ function renderNewSession(wrap) {
         pickNewLevel(m);
       },
     })), 'Gemini / Antigravity', buildQuotaCard('agy'));
+    const openCodexQuota = () => openSheet([], 'Codex (OpenAI) · 额度', buildQuotaCard('codex'));
     openSheet([
       { label:'DeepSeek (DSH)', sub: formatQuotaSub('dsh'), icon:'⌘', checked: isNative || curChoice.agentId === 'dsh', run: openDeepSeekModels },
       { label:'Gemini / Antigravity', sub: formatQuotaSub('agy'), icon:'◈', checked: curChoice.agentId === 'agy', run: openAgyModels },
+      { label:'Codex (OpenAI)', sub: formatQuotaSub('codex'), icon:'🤖', run: openCodexQuota },
     ], '选择厂商');
   }}, el('span', { class:'ci', html: sheetIconSVG(curChoice.agentId === 'agy' ? 'spark' : 'term') }),
     el('b', { text: curChoice.label || 'DSH 原生' }));

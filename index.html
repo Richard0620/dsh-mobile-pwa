@@ -1371,7 +1371,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v279';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v281';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -6493,6 +6493,15 @@ function formatQuotaSub(kind, q = state.quota) {
     }
     return '余额：—';
   }
+  if (kind === 'codex') {
+    const cx = q && q.codex;
+    if (cx && cx.ok && (cx.h5 || cx.weekly)) {
+      const parts = [cx.h5 ? `5h ${cx.h5.pct}%` : '', cx.weekly ? `周 ${cx.weekly.pct}%` : ''].filter(Boolean);
+      const plan = cx.planType ? ` ${cx.planType[0].toUpperCase()}${cx.planType.slice(1)}` : '';
+      return `Codex${plan} · ${parts.join(' · ')}`;
+    }
+    return '额度：—';
+  }
   const gp = q && q.geminiPool;
   if (gp && gp.running) {
     const accs = Array.isArray(gp.accounts) ? gp.accounts : [];
@@ -6546,6 +6555,26 @@ function buildQuotaCard(kind) {
       box.append(el('div', { class: 'qhead' },
         el('span', { text: `DeepSeek API 余额：${val}` }),
         refBtn));
+      return;
+    }
+    if (kind === 'codex') {
+      const cx = state.quota && state.quota.codex;
+      if (!cx || !cx.ok || (!cx.h5 && !cx.weekly)) {
+        box.append(el('div', { class: 'qhead' },
+          el('span', { text: 'Codex：未登录或暂不可用' }),
+          refBtn));
+        return;
+      }
+      const name = String(cx.email || 'Codex').split('@')[0];
+      const plan = cx.planType ? ` (${cx.planType[0].toUpperCase()}${cx.planType.slice(1)})` : '';
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: `${name}${plan}` }),
+        refBtn));
+      box.append(el('div', { class: 'qsec', text: 'Codex' }));
+      const r5 = renderBucketRow('5h 限额', cx.h5);
+      const rw = renderBucketRow('周限额', cx.weekly);
+      if (r5) box.append(r5);
+      if (rw) box.append(rw);
       return;
     }
     const gp = state.quota && state.quota.geminiPool;
@@ -8262,8 +8291,9 @@ function openModelPicker() {
   const isAcp = isAcpSession(state.sessionId);
   const sess = isAcp ? (state.acpSessions || []).find(x => x.sessionId === state.sessionId) : null;
   const isDsh = (sess && sess.acpAgentId === 'dsh') || groups.some(g => (g.models || []).some(m => /^deepseek/i.test(m.name || m.id || '')));
+  const isCodex = sess && sess.acpAgentId === 'codex';
   const headerNode = isAcp
-    ? buildQuotaCard(isDsh ? 'dsh' : 'agy')
+    ? buildQuotaCard(isDsh ? 'dsh' : isCodex ? 'codex' : 'agy')
     : (state.quota && state.quota.deepseek && state.quota.deepseek.ok ? buildQuotaCard('dsh') : null);
   const items = [];
   for (const g of groups) {
@@ -11896,9 +11926,11 @@ function renderNewSession(wrap) {
         pickNewLevel(m);
       },
     })), 'Gemini / Antigravity', buildQuotaCard('agy'));
+    const openCodexQuota = () => openSheet([], 'Codex (OpenAI) · 额度', buildQuotaCard('codex'));
     openSheet([
       { label:'DeepSeek (DSH)', sub: formatQuotaSub('dsh'), icon:'⌘', checked: isNative || curChoice.agentId === 'dsh', run: openDeepSeekModels },
       { label:'Gemini / Antigravity', sub: formatQuotaSub('agy'), icon:'◈', checked: curChoice.agentId === 'agy', run: openAgyModels },
+      { label:'Codex (OpenAI)', sub: formatQuotaSub('codex'), icon:'🤖', run: openCodexQuota },
     ], '选择厂商');
   }}, el('span', { class:'ci', html: sheetIconSVG(curChoice.agentId === 'agy' ? 'spark' : 'term') }),
     el('b', { text: curChoice.label || 'DSH 原生' }));

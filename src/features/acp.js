@@ -72,6 +72,15 @@ function formatQuotaSub(kind, q = state.quota) {
     }
     return '余额：—';
   }
+  if (kind === 'codex') {
+    const cx = q && q.codex;
+    if (cx && cx.ok && (cx.h5 || cx.weekly)) {
+      const parts = [cx.h5 ? `5h ${cx.h5.pct}%` : '', cx.weekly ? `周 ${cx.weekly.pct}%` : ''].filter(Boolean);
+      const plan = cx.planType ? ` ${cx.planType[0].toUpperCase()}${cx.planType.slice(1)}` : '';
+      return `Codex${plan} · ${parts.join(' · ')}`;
+    }
+    return '额度：—';
+  }
   const gp = q && q.geminiPool;
   if (gp && gp.running) {
     const accs = Array.isArray(gp.accounts) ? gp.accounts : [];
@@ -125,6 +134,26 @@ function buildQuotaCard(kind) {
       box.append(el('div', { class: 'qhead' },
         el('span', { text: `DeepSeek API 余额：${val}` }),
         refBtn));
+      return;
+    }
+    if (kind === 'codex') {
+      const cx = state.quota && state.quota.codex;
+      if (!cx || !cx.ok || (!cx.h5 && !cx.weekly)) {
+        box.append(el('div', { class: 'qhead' },
+          el('span', { text: 'Codex：未登录或暂不可用' }),
+          refBtn));
+        return;
+      }
+      const name = String(cx.email || 'Codex').split('@')[0];
+      const plan = cx.planType ? ` (${cx.planType[0].toUpperCase()}${cx.planType.slice(1)})` : '';
+      box.append(el('div', { class: 'qhead' },
+        el('span', { text: `${name}${plan}` }),
+        refBtn));
+      box.append(el('div', { class: 'qsec', text: 'Codex' }));
+      const r5 = renderBucketRow('5h 限额', cx.h5);
+      const rw = renderBucketRow('周限额', cx.weekly);
+      if (r5) box.append(r5);
+      if (rw) box.append(rw);
       return;
     }
     const gp = state.quota && state.quota.geminiPool;
