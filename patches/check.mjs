@@ -8,6 +8,7 @@
  *   2. 插件目录 / 补丁依赖模块是否还在（升级后路径可能变）
  *   3. 已安装的 push-notify.js 是否就是仓库这份（hash 不一致 = 需要重新 cp + 重启 DSH）
  *   4. 已安装文件里是否还有 badgeNumber / mirrorToWebPush
+ *   5. 已安装的 lib/mobile/guarded.js 是否含 Web PWA 放行补丁（isWebPwa）且语法通过
  */
 import { readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -64,6 +65,25 @@ if (existsSync(installed) && existsSync(repoPatch)) {
     if (text.includes(key)) line(`✓ 已安装补丁包含 ${key}`);
     else fails.push(`已安装补丁缺少 ${key}，补丁可能被插件升级覆盖`);
   }
+}
+
+// 5. guarded.js Web PWA 放行补丁（0.5.194+ 强制 E2EE 对 platform === 'web' 放行）
+const guarded = join(mobileDir, 'guarded.js');
+if (existsSync(guarded)) {
+  const guardedText = readFileSync(guarded, 'utf8');
+  if (guardedText.includes('isWebPwa')) {
+    line('✓ 已安装 guarded.js 包含 isWebPwa（Web PWA 放行补丁）');
+  } else {
+    fails.push('已安装的 lib/mobile/guarded.js 缺少 isWebPwa（Web PWA 放行补丁缺失）：请运行 patches/reapply-push-patch.ps1，然后彻底重启 DSH 桌面端');
+  }
+  const g = spawnSync(process.execPath, ['--check', guarded], { stdio: 'ignore' });
+  if (g.status !== 0) {
+    fails.push('已安装的 lib/mobile/guarded.js 语法检查未通过：请检查文件或运行 patches/reapply-push-patch.ps1 后彻底重启 DSH 桌面端');
+  } else {
+    line('✓ 已安装 guarded.js 语法通过');
+  }
+} else {
+  line('· 未找到 lib/mobile/guarded.js（跳过 Web PWA 放行检查）');
 }
 
 console.log('');

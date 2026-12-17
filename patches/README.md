@@ -51,6 +51,49 @@
 3. 没变还消失 → 检查是不是别的会话覆盖过这个文件（`git log` 里搜 push-notify）
 
 重贴后**必须重启 DSH** 才生效（Node 模块加载后不热更新）。
+## 第三个补丁：`lib/mobile/guarded.js` 的 Web PWA 放行（适配 `dsh-mobile-plugin 0.5.194+`）
+
+`dsh-mobile-plugin 0.5.194+` 对原生 App 强制要求 `X-Dsh-Proto: 2` E2EE 信封，
+会把使用自有 HTTPS + Bearer Token 的浏览器 PWA 拦成 `400 e2ee-required`。
+本地补丁在 `guarded.js` 的 `const authRecord = req.__dshRecord` 之后注入：
+
+```js
+const isWebPwa = Boolean(authRecord && authRecord.platform === 'web')
+if (envelope && authRecord && !isWebPwa && !authRecord.deviceKey) { /* ... */ }
+if (envelope && authRecord && !isWebPwa && !isProto2(req)) { /* ... */ }
+```
+
+只放行 `platform === 'web'` 的 PWA；原生 iOS/Android 仍强制 E2EE。
+
+### 重贴与校验
+
+`patches/reapply-push-patch.ps1` 同时负责两份宿主补丁，路径与 `patches/check.mjs` 一致：
+`DSH_HOME` 默认 `%USERPROFILE%\.dsh`，`DSH_PROFILE` 默认 `desktop`。
+
+```powershell
+# 重新贴上/自愈 push-notify.js 与 guarded.js（guarded.js 幂等，仅在缺少 isWebPwa 时注入）
+powershell -NoProfile -ExecutionPolicy Bypass -File patches\reapply-push-patch.ps1
+
+# 校验 5 项：仓库补丁语法、依赖模块、已安装 push-notify hash/关键函数、guarded.js isWebPwa + 语法
+node patches\check.mjs
+```
+
+`guarded.js` 补丁流程：已含 `isWebPwa` 直接跳过；只有找到
+`const authRecord = req.__dshRecord` 及其后的两处 E2EE 拦截条件才动手，先备份
+`guarded.js.bak-<timestamp>`，候选文件以**无 BOM UTF-8** 写入并通过 `node --check`
+后才替换；锚点对不上（上游改版）只记日志告警并跳过，不会强行改坏上游文件。
+`check.mjs` 第 5 项会检查已安装的 `guarded.js` 是否包含 `isWebPwa` 且语法通过；
+缺失时提示运行 `patches/reapply-push-patch.ps1` 并**彻底重启 DSH 桌面端**。
+
+> 补丁生效必须**彻底退出并重启 DSH 桌面端**（不是只重启 PWA 或刷新页面）。
+> `reapply-push-patch.ps1` 必须保持 UTF-8 with BOM，否则 Windows PowerShell 5.1 会按 ANSI 解析导致 `scripts/preflight.mjs` 报错。
+
+### `push-notify.js` 自身加固
+
+- 完成/失败通知先查 `recentlySent` 去重再镜像到 Web Push，避免同一轮收尾重复推送；
+- Web Push `tag` 改为稳定指纹（如 `dsh-done-${sessionId}-${turn}`），同类通知可折叠；
+- `fetch` 带 `AbortSignal.timeout(8000)` 超时保护，失败只记一行简洁日志。
+
 ## 第二个补丁：`mirror/pusher.cjs` 的完成推送兜底（2026-11-22）
 
 **症状**：审批推送一直正常，「已完成」推送一条都不发。

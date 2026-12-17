@@ -222,21 +222,42 @@ function createPushNotifier(deps) {
       : kind === 'failed' ? '失败'
       : '提醒';
     const badge = badgeNumber(sessionId);
+    const turn = payload && payload.turn;
+    let tag = payload && typeof payload.tag === 'string' ? payload.tag : '';
+    if (!tag) {
+      if (kind === 'done' || kind === 'completed' || kind === 'failed') {
+        tag = `dsh-done-${sessionId || ''}-${turn !== undefined && turn !== null ? turn : ''}`;
+      } else {
+        const rpcId = payload && payload.interaction && payload.interaction.rpcId;
+        tag = `${String(kind || 'push')}-${String(sessionId || '')}${rpcId ? '-' + rpcId : ''}`;
+      }
+    }
     const json = JSON.stringify({
       title: 'DSH · ' + label + ' · ' + title,
       body: body.slice(0, 200),
       sessionId,
       kind,
       ...(badge === null ? {} : { badge }),
-      tag: String(kind || 'push') + '-' + String(sessionId || '') + '-' + Date.now(),
+      tag,
     });
     // 有的运行时没有全局 fetch（或版本较老），用 https 兜底，别让提醒静默丢掉
     if (typeof fetch === 'function') {
+      const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(8000)
+        : undefined;
       fetch(target.url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-push-secret': target.secret },
         body: json,
-      }).catch(() => {});
+        ...(signal ? { signal } : {}),
+      }).then((res) => {
+        if (res && res.ok === false) console.warn('[webpush] mirror failed: HTTP', res.status);
+      }).catch((err) => {
+        const reason = err && err.name === 'TimeoutError'
+          ? 'timeout 8000ms'
+          : ((err && err.message) || String(err));
+        console.warn('[webpush] mirror failed:', reason);
+      });
     } else {
       postJsonViaHttps(target.url, target.secret, json);
     }
@@ -335,20 +356,23 @@ function createPushNotifier(deps) {
   function notifyTurnEnded(sessionId, fact, title) {
     if (!sessionId || !fact || typeof fact.turn !== 'number') return;
     if (fact.status !== 'completed' && fact.status !== 'failed') return;
-    // 分级表在这一步判：关着就不发，也**不记去重账**——用户中途改回响铃时，下一次观察同一次
-    // 收尾还能发出去。
+    // 先查去重账，确认这一轮收尾还没发过，再镜像 Web Push，避免 PWA 收到重复完成通知。
+    const fingerprint = `${sessionId}:${fact.turn}:${fact.status}`;
+    if (recentlySent(fingerprint, FRAME_TTL_MS)) return;
     // 给 PWA 的完成提醒：不经过原生 App 的偏好分级表，文案也写清楚
     try {
       mirrorToWebPush({
         title: title || String(sessionId).slice(0, 8),
         body: fact.status === 'failed' ? '这一轮失败了，回来看下' : '这一轮跑完了，回来看下结果',
         sessionId,
+        turn: fact.turn,
+        tag: `dsh-done-${sessionId}-${fact.turn}`,
         pushKind: fact.status === 'failed' ? 'failed' : 'completed',
       });
     } catch {}
+    // 分级表在这一步判：关着就不发，也**不记去重账**——用户中途改回响铃时，下一次观察同一次
+    // 收尾还能发出去。
     if (mutedEverywhere(eventTypeOf(fact.status))) return;
-    const fingerprint = `${sessionId}:${fact.turn}:${fact.status}`;
-    if (recentlySent(fingerprint, FRAME_TTL_MS)) return;
     // 文案只用跨语言的事实，不写死某一门语言：这条推送由系统直接显示，App 没机会再本地化
     // （没有通知服务扩展），而这个列表在电脑上、读它的手机可能被设成十门语言里的任一门。
     // 所以标题是会话名（用户自己起的），正文只给「成没成」一个符号。

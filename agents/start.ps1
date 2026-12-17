@@ -32,7 +32,19 @@ if (-not $listen) {
     -RedirectStandardError  (Join-Path $logDir 'bridge.err.log')
   L 'bridge started'
 } else {
-  L 'bridge already listening'
+  $healthy = $false
+  try {
+    $resp = Invoke-WebRequest -Uri 'http://127.0.0.1:18888/health' -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+    $healthy = ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300)
+  } catch {
+    $healthy = $false
+  }
+  if ($healthy) {
+    L 'bridge already listening (health OK)'
+  } else {
+    $pids = @($listen | Select-Object -ExpandProperty OwningProcess -Unique) -join ','
+    L ("WARNING: port 18888 is listening (pid={0}) but http://127.0.0.1:18888/health failed; zombie process occupying the port? inspect/kill the stale bridge and restart" -f $pids)
+  }
 }
 
 $running = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
