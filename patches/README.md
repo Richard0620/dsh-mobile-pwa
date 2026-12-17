@@ -70,6 +70,16 @@ if (envelope && authRecord && !isWebPwa && !isProto2(req)) { /* ... */ }
 `patches/reapply-push-patch.ps1` 同时负责两份宿主补丁，路径与 `patches/check.mjs` 一致：
 `DSH_HOME` 默认 `%USERPROFILE%\.dsh`，`DSH_PROFILE` 默认 `desktop`。
 
+在 `dsh-mobile-plugin 0.5.194+` 中，旧的 `lib/mobile/push-notify.js`（以及 `notification-prefs.js`）
+已被宿主重构移除，此时两份脚本都会自动识别：
+
+- `patches/check.mjs` 会提示 `· 插件已重构不含旧 lib/mobile/push-notify.js（跳过旧版推送补丁检查）`，
+  不再把旧文件的缺失计为失败，只严格校验 `guarded.js` 是否含 `isWebPwa` 且语法通过；
+- `patches/reapply-push-patch.ps1` 在旧 `push-notify.js` 不存在时静默跳过该补丁，
+  继续执行 `guarded.js` 的锚点注入补丁，不会提前退出或报错。
+
+老版插件（如 `0.5.93`）仍保留 `push-notify.js` 时，`check.mjs` 照常执行旧版依赖、hash 与标记检查。
+
 ```powershell
 # 重新贴上/自愈 push-notify.js 与 guarded.js（guarded.js 幂等，仅在缺少 isWebPwa 时注入）
 powershell -NoProfile -ExecutionPolicy Bypass -File patches\reapply-push-patch.ps1

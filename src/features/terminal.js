@@ -505,4 +505,4 @@ function openTerminal(paneId, cwdHint, opts) {
 
 // 子 iframe（/agents/）没有 token 时向父页面要；父页面用 postMessage 回传，避免 token 进 URL 和访问日志。
 
-export { loadTermAgents, newTerminal, renderTerminalTab, termAgents, termToken };
+export { loadTermAgents, newTerminal, openTerminal, renderTerminalTab, termAgents, termToken };
