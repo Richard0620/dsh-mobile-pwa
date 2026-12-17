@@ -10,6 +10,7 @@
 
 | 版本 | 日期 | 会话 | 改动摘要 | 影响面 | 验证方式 |
 |---|---|---|---|---|---|
+| v281 | 2026-12-17 | main | 补充 Codex 额度识别与展示（5h/周限额）；修复 preview-bundle 在 DSH 0.3.x 宿主下缺 auth:anonymous 导致端口预览 401 的问题 | 全员 | preflight 通过；全量单测与 preview-bundle 单测全绿 |
 | v279 | 2026-12-17 | main | 修复 terminal.js 漏导出 openTerminal；配对页支持 dsh-mobile-plugin 0.5.194+ 协议 v2 加密二维码/票据配对；适配 0.5.194 补丁检查 | 全员 | preflight 通过；全量单测全绿 |
 | v277 | 2026-12-16 | main | 会话列表与未读区与 DSH 桌面端工作区对齐：自动隐藏子代理与未登记的 Agent/CLI 会话；lan-server 剥离 Sec-Fetch-* 头修复 iOS Safari 直连 403 | 全员 | node scripts/preflight.mjs 通过；单测通过 |
 | v275 | 2026-12-16 | main | 修复保留终端 Token 时无法进入 DSH 配对页的死锁：顶部未配对胶囊与设置页新增配对入口，配对后立即探测局域网直连，lan-server 反代剥离外部 Origin 防 403 | 全员 | node scripts/preflight.mjs 通过；单测通过 |

@@ -31,10 +31,15 @@ test('formatQuotaSub renders DeepSeek balance and CLIProxyAPI summary quotas', (
     },
   };
   const qFallback = { geminiPool: { running: true, accountCount: 2, activeCount: 2 } };
+  const qCodex = {
+    codex: { ok: true, planType: 'plus', h5: { pct: 100 }, weekly: { pct: 98 } },
+  };
   assert.equal(formatQuotaSub('dsh', q1), '余额：¥325.52');
   assert.equal(formatQuotaSub('agy', q1), 'Gemini 5h 66% · 周 8%');
   assert.equal(formatQuotaSub('agy', q2), '2 账号 · Gemini 周 8%/100%');
   assert.equal(formatQuotaSub('agy', qFallback), '账号池：2/2 在线');
+  assert.equal(formatQuotaSub('codex', qCodex), 'Codex Plus · 5h 100% · 周 98%');
+  assert.equal(formatQuotaSub('codex', null), '额度：—');
   assert.equal(formatQuotaSub('dsh', null), '余额：—');
   assert.equal(formatQuotaSub('agy', null), '额度：—');
 });

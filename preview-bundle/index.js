@@ -1500,11 +1500,13 @@ export function apply(ctx, config = {}) {
   guard(TICKET_PATH, () => ctx.webServer.register({
     kind: 'exact',
     path: TICKET_PATH,
+    auth: 'anonymous',
     handler: (req, res) => gateway.handleTicket(req, res),
   }))
   guard(PREFIX, () => ctx.webServer.register({
     kind: 'prefix',
     path: PREFIX,
+    auth: 'anonymous',
     handler: (req, res) => gateway.handlePreview(req, res),
   }))
 
