@@ -20,8 +20,8 @@ function Write-Log($msg) {
 }
 
 function Invoke-PushNotifyPatch {
+  if (-not (Test-Path $dst)) { return }                # 0.5.194+ 已移除旧文件，静默跳过，继续 guarded.js
   if (-not (Test-Path $src)) { Write-Log '源补丁不存在，跳过 push-notify.js'; return }
-  if (-not (Test-Path $dst)) { Write-Log '插件 push-notify.js 不存在（可能未安装），跳过'; return }
 
   $cur = Get-Content $dst -Raw -Encoding UTF8
   if ($cur -match 'mirrorToWebPush') { return }          # 已打过，静默退出
