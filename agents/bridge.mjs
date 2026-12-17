@@ -4,7 +4,7 @@
 import http from "node:http";
 import net from "node:net";
 import { execFile, spawn } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, copyFileSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, lstatSync, statSync, renameSync, cpSync, copyFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, basename, resolve } from "node:path";
 import { homedir, networkInterfaces } from "node:os";
@@ -15,6 +15,10 @@ const UI_FILE = process.env.UI_FILE || join(HERE, "ui.html");
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || 18888);
 const TOKEN = process.env.BRIDGE_TOKEN || "";
+if (!TOKEN && process.env.ALLOW_NO_AUTH !== "1") {
+  console.error("BRIDGE_TOKEN is required (or explicitly set ALLOW_NO_AUTH=1)");
+  process.exit(1);
+}
 
 function run(args, timeout = 20000) {
   return new Promise((resolve, reject) => {
@@ -101,9 +105,43 @@ function saveDshStore() {
       if (Array.isArray(e.messages) && e.messages.length > DSH_MAX_MESSAGES) e.messages = e.messages.slice(-DSH_MAX_MESSAGES);
     }
     mkdirSync(dirname(DSH_CHAT_FILE), { recursive: true });
-    writeFileSync(DSH_CHAT_FILE, JSON.stringify(dshStore));
+    const tmp = DSH_CHAT_FILE + ".tmp";
+    writeFileSync(tmp, JSON.stringify(dshStore));
+    renameSync(tmp, DSH_CHAT_FILE);
   } catch {}
 }
+const interruptedDshEntries = Object.values(dshStore).filter((entry) => entry?.busy === true);
+for (const entry of interruptedDshEntries) entry.busy = false;
+if (interruptedDshEntries.length) saveDshStore();
+
+function killTree(pid, child) {
+  if (!pid) return;
+  const fallback = () => {
+    try { child.kill(); } catch {}
+    child.stdout.destroy();
+    child.stderr.destroy();
+  };
+  if (process.platform === "win32") {
+    execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (err) => {
+      if (err) fallback();
+    });
+  } else {
+    fallback();
+  }
+}
+
+function cancelDshWork(pane) {
+  for (let i = dshQueue.length - 1; i >= 0; i--) {
+    if (dshQueue[i].pane === pane) dshQueue.splice(i, 1);
+  }
+  const rec = dshChildren.get(pane);
+  if (rec && !rec.stopped) {
+    rec.stopped = true;
+    killTree(rec.child.pid, rec.child);
+  }
+  return rec;
+}
+
 function dshTurn(entry, text, pane, onEvent) {
   return new Promise((resolve) => {
     const args = [DSH_BIN, "--profile", "headless", "--json"];
@@ -134,7 +172,7 @@ function dshTurn(entry, text, pane, onEvent) {
     if (pane) dshChildren.set(pane, rec);
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill(); } catch {}
+      killTree(child.pid, child);
     }, DSH_TIMEOUT_MS);
     child.stdout.on("data", (d) => {
       buf += d.toString("utf8");
@@ -149,13 +187,13 @@ function dshTurn(entry, text, pane, onEvent) {
     child.stderr.on("data", (d) => { err += d.toString("utf8"); });
     child.on("error", (e) => {
       clearTimeout(timer);
-      if (pane) dshChildren.delete(pane);
+      if (dshChildren.get(pane) === rec) dshChildren.delete(pane);
       resolve({ text: "", sid, err: String(e), code: -1, stopped: !!rec.stopped });
     });
     child.on("close", (code) => {
       if (buf.trim()) { try { handle(JSON.parse(buf)); } catch {} }
       clearTimeout(timer);
-      if (pane) dshChildren.delete(pane);
+      if (dshChildren.get(pane) === rec) dshChildren.delete(pane);
       if (timedOut) err = (err ? err + "\n" : "") + "timeout after " + Math.round(DSH_TIMEOUT_MS / 60000) + " min";
       resolve({ text: (final && final.text) || "", sid, err, code, stopped: !!rec.stopped });
     });
@@ -168,27 +206,42 @@ function drainDshQueue() {
   if (!job) return;
   dshRunning++;
   (async () => {
-    let r = await dshTurn(job.entry, job.text, job.pane, (ev) => dshEmit(job.pane, ev));
-    // Sessions created before the isolated DSH home existed are unknown there;
-    // retry once without --session-id so the pane keeps working.
-    if (r.err && /does not exist/i.test(r.err) && /session/i.test(r.err) && job.entry.sessionId) {
-      delete job.entry.sessionId;
+    try {
+      const isCurrent = () => dshStore[job.pane] === job.entry;
+      const emit = (ev) => { if (isCurrent()) dshEmit(job.pane, ev); };
+      let r = await dshTurn(job.entry, job.text, job.pane, emit);
+      if (!isCurrent()) return;
+      // Sessions created before the isolated DSH home existed are unknown there;
+      // retry once without --session-id so the pane keeps working.
+      if (!r.stopped && r.err && /does not exist/i.test(r.err) && /session/i.test(r.err) && job.entry.sessionId) {
+        delete job.entry.sessionId;
+        saveDshStore();
+        r = await dshTurn(job.entry, job.text, job.pane, emit);
+      }
+      if (!isCurrent()) return;
+      if (r.sid) job.entry.sessionId = r.sid;
+      if (r.text) {
+        job.entry.messages.push({ role: "assistant", text: r.text, time: new Date().toISOString() });
+      } else {
+        const msg = r.stopped ? "\u5DF2\u505C\u6B62" : ((r.err || "").trim() || ("exit " + r.code));
+        job.entry.error = msg.slice(0, 4000);
+        job.entry.messages.push({ role: "assistant", text: "\u26A0\uFE0F " + msg, time: new Date().toISOString() });
+      }
+      job.entry.busy = false;
       saveDshStore();
-      r = await dshTurn(job.entry, job.text, job.pane, (ev) => dshEmit(job.pane, ev));
+      dshEmit(job.pane, { type: "done", message: job.entry.messages[job.entry.messages.length - 1] || null });
+    } catch (err) {
+      console.error("DSH job failed", err);
+      if (dshStore[job.pane] === job.entry) {
+        job.entry.busy = false;
+        job.entry.error = "DSH job failed";
+        saveDshStore();
+        dshEmit(job.pane, { type: "done", message: null });
+      }
+    } finally {
+      dshRunning = Math.max(0, dshRunning - 1);
+      drainDshQueue();
     }
-    if (r.sid) job.entry.sessionId = r.sid;
-    if (r.text) {
-      job.entry.messages.push({ role: "assistant", text: r.text, time: new Date().toISOString() });
-    } else {
-      const msg = r.stopped ? "\u5DF2\u505C\u6B62" : ((r.err || "").trim() || ("exit " + r.code));
-      job.entry.error = msg.slice(0, 4000);
-      job.entry.messages.push({ role: "assistant", text: "\u26A0\uFE0F " + msg, time: new Date().toISOString() });
-    }
-    job.entry.busy = false;
-    saveDshStore();
-    dshEmit(job.pane, { type: "done", message: job.entry.messages[job.entry.messages.length - 1] || null });
-    dshRunning--;
-    drainDshQueue();
   })();
 }
 
@@ -428,7 +481,7 @@ const LAN_PORT = Number(process.env.LAN_PORT || 8443);
 const LAN_REFRESH_SCRIPT = resolve(HERE, "..", "lan-refresh.ps1");
 const LAN_IPS_FILE = join(process.env.LOCALAPPDATA || "", "agents-bridge", "lan-ips.txt");
 let lanEnsureInFlight = null;
-let lanEnsureLast = { at: 0, result: null };
+let lanEnsureLast = { key: null, at: 0, result: null };
 
 function getLocalLanIps() {
   const ips = new Set();
@@ -470,7 +523,7 @@ async function ensureLanServer() {
     return { ok: true, listening: true, refreshed: false, ips, port: LAN_PORT };
   }
   if (lanEnsureInFlight) return lanEnsureInFlight;
-  if (Date.now() - lanEnsureLast.at < 15000 && lanEnsureLast.result) {
+  if (lanEnsureLast.key === key && Date.now() - lanEnsureLast.at < 15000 && lanEnsureLast.result) {
     return { ...lanEnsureLast.result, cached: true };
   }
   if (!existsSync(LAN_REFRESH_SCRIPT)) {
@@ -495,13 +548,13 @@ async function ensureLanServer() {
         if (up) break;
         await new Promise((r) => setTimeout(r, 300));
       }
-      const res = { ok: true, listening: up, refreshed: true, ips: getLocalLanIps(), port: LAN_PORT };
-      lanEnsureLast = { at: Date.now(), result: res };
+      const res = { ok: Boolean(up), listening: up, refreshed: true, ips: getLocalLanIps(), port: LAN_PORT };
+      lanEnsureLast = { key, at: Date.now(), result: res };
       return res;
     } catch (e) {
       const up = await probeLocalPort(LAN_PORT);
       const res = { ok: false, listening: up, refreshed: false, ips, port: LAN_PORT, error: String((e && e.message) || e) };
-      lanEnsureLast = { at: Date.now(), result: res };
+      lanEnsureLast = { key, at: Date.now(), result: res };
       return res;
     } finally {
       lanEnsureInFlight = null;
@@ -558,13 +611,19 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, JSON.stringify({ ok: false, error: String((e && e.message) || e) }));
       }
       const entries = [];
-      for (const d of dirents) {
-        const fullPath = join(resolvedDir, d.name);
-        let st;
-        try { st = statSync(fullPath); } catch { continue; }   // 权限/竞态/断链：读不到就过滤掉
-        const isDir = st.isDirectory();
-        if (!isDir && !st.isFile()) continue;                  // 管道、设备等特殊文件不展示
-        entries.push({ name: d.name, path: fullPath, isDir, size: isDir ? 0 : (st.size || 0) });
+      let statCount = 0;
+      for (const isDirectory of [true, false]) {
+        for (const d of dirents) {
+          if (statCount >= 400) break;
+          if (d.isSymbolicLink() || (isDirectory ? !d.isDirectory() : !d.isFile())) continue;
+          statCount++;
+          const fullPath = join(resolvedDir, d.name);
+          let st;
+          try { st = lstatSync(fullPath); } catch { continue; }   // 权限/竞态/断链：读不到就过滤掉
+          const isDir = st.isDirectory();
+          if (!isDir && !st.isFile()) continue;                  // 管道、设备等特殊文件不展示
+          entries.push({ name: d.name, path: fullPath, isDir, size: isDir ? 0 : (st.size || 0) });
+        }
       }
       entries.sort((a, b) => (Number(b.isDir) - Number(a.isDir))
         || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
@@ -688,6 +747,9 @@ const server = http.createServer(async (req, res) => {
         agentKind = String(a.agent || a.kind || "").toLowerCase();
         agentName = a.name || a.agent || "";
       }
+      if (sid.includes("..") || sid.includes("/") || sid.includes("\\")) {
+        return send(res, 400, JSON.stringify({ error: "invalid session id" }));
+      }
       if (!sid && !pane) return send(res, 400, JSON.stringify({ error: "pane or session required" }));
       let file = "";
       let messages = [];
@@ -746,7 +808,7 @@ const server = http.createServer(async (req, res) => {
       for (const ev of t.events) { try { res.write(JSON.stringify(ev) + "\n"); } catch {} }
       t.subs.add(res);
       const ka = setInterval(() => { try { res.write(JSON.stringify({ type: "ping" }) + "\n"); } catch {} }, 15000);
-      req.on("close", () => { clearInterval(ka); t.subs.delete(res); });
+      res.on("close", () => { clearInterval(ka); t.subs.delete(res); });
       return;
     }
     if (req.method === "POST" && url.pathname === "/dsh/start") {
@@ -802,11 +864,11 @@ const server = http.createServer(async (req, res) => {
       const body = JSON.parse((await readBody(req)) || "{}");
       if (!body.pane) return send(res, 400, JSON.stringify({ error: "pane required" }));
       const e = dshStore[body.pane];
+      cancelDshWork(body.pane);
       if (e) {
-        e.sessionId = "";
-        e.messages = [];
-        e.busy = false;
-        e.error = "";
+        dshStore[body.pane] = { ...e, sessionId: "", messages: [], busy: false, error: "" };
+        const turn = dshTurns.get(body.pane);
+        if (turn) turn.events = [];
         saveDshStore();
       }
       return send(res, 200, JSON.stringify({ ok: true }));
@@ -814,8 +876,14 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/dsh/close") {
       const body = JSON.parse((await readBody(req)) || "{}");
       if (!body.pane) return send(res, 400, JSON.stringify({ error: "pane required" }));
+      cancelDshWork(body.pane);
       delete dshStore[body.pane];
-      try { dshTurns.delete(body.pane); } catch {}
+      const turn = dshTurns.get(body.pane);
+      dshTurns.delete(body.pane);
+      if (turn) {
+        for (const res of turn.subs) res.end();
+        turn.subs.clear();
+      }
       saveDshStore();
       return send(res, 200, JSON.stringify({ ok: true }));
     }
@@ -824,12 +892,7 @@ const server = http.createServer(async (req, res) => {
       if (!body.pane) return send(res, 400, JSON.stringify({ error: "pane required" }));
       const e = dshStore[body.pane];
       if (!e) return send(res, 404, JSON.stringify({ error: "no dsh session" }));
-      for (let i = dshQueue.length - 1; i >= 0; i--) if (dshQueue[i].pane === body.pane) dshQueue.splice(i, 1);
-      const rec = dshChildren.get(body.pane);
-      if (rec) {
-        rec.stopped = true;
-        try { rec.child.kill(); } catch {}
-      } else {
+      if (!cancelDshWork(body.pane)) {
         e.busy = false;
         dshEmit(body.pane, { type: "done", message: null });
       }

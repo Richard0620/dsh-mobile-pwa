@@ -198,13 +198,13 @@ const CORS_EXTRA = (process.env.LAN_CORS_ORIGINS || '').split(',').map((s) => s.
 const CORS_ALLOW_HEADERS = 'authorization, content-type, x-dsh-instance, x-dsh-fresh, accept';
 const CORS_ALLOW_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
 
+function isAllowedOrigin(origin) {
+  return CORS_EXTRA.includes(origin) || CORS_ORIGIN.test(origin) || origin === 'https://dsh.easymana.online:8443';
+}
+
 function applyCors(req, res) {
   const origin = req.headers.origin;
-  if (!origin) return false;
-  if (!CORS_EXTRA.includes(origin) && !CORS_ORIGIN.test(origin) && origin !== 'https://dsh.easymana.online:8443') {
-    // 明确不加头，浏览器自会拦
-    return false;
-  }
+  if (!origin || !isAllowedOrigin(origin)) return false;
   res.setHeader('access-control-allow-origin', origin);
   res.setHeader('vary', 'origin');
   res.setHeader('access-control-allow-headers', CORS_ALLOW_HEADERS);
@@ -314,6 +314,7 @@ function startMdns({ name, ips }) {
 const handler = (req, res) => {
   const path = (req.url || '/').split('?')[0];
   const cors = applyCors(req, res);
+  if (req.headers.origin !== undefined && !cors) return send(res, 403, "Forbidden");
   if (req.method === 'OPTIONS' && cors) {
     res.writeHead(204);
     res.end();
@@ -335,12 +336,20 @@ const server = flags.pfx
 
 // WebSocket / upgrade 帧级透传：现在 PWA 只用 SSE，将来加 HMR 也能直接过
 server.on('upgrade', (req, socket, head) => {
+  if (req.headers.origin !== undefined && !isAllowedOrigin(req.headers.origin)) {
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    return;
+  }
   const path = (req.url || '/').split('?')[0];
   if (!API_PREFIXES.some((p) => path === p || path.startsWith(p))) { socket.destroy(); return; }
   const up = net.connect(UP_PORT, UP_HOST, () => {
     const lines = [`${req.method || 'GET'} ${req.url} HTTP/1.1`];
-    for (let i = 0; i < req.rawHeaders.length; i += 2) lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
-    socket.write(lines.join('\r\n') + '\r\n\r\n');
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const name = req.rawHeaders[i].toLowerCase();
+      if (name === 'origin' || name === 'referer' || name.startsWith('sec-fetch-')) continue;
+      lines.push(req.rawHeaders[i] + ': ' + req.rawHeaders[i + 1]);
+    }
+    up.write(lines.join('\r\n') + '\r\n\r\n');
     if (head && head.length) up.write(head);
     up.pipe(socket);
     socket.pipe(up);
