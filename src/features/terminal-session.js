@@ -1,5 +1,6 @@
+import { rememberSession } from '../core/config.js';
 import { paint, paintSession, render } from '../core/bus.js';
-import { state, ui } from '../core/state.js';
+import { state, ui, uuid } from '../core/state.js';
 import { toast } from '../core/toast.js';
 import { syncBadge } from '../core/badge.js';
 
@@ -9,6 +10,7 @@ import { syncBadge } from '../core/badge.js';
 
 const TERM = {
   gen: 0,
+  lastEventSeq: 0,
   streamCtrl: null,     // /agents/dsh/stream 的 AbortController
   streamRetryTimer: null, // 流断线后的重连定时器
   streamRetryCount: 0,    // 连续重连次数（连上并收到事件后清零）
@@ -483,6 +485,12 @@ function syncDshMessages() {
 }
 
 function applyDshState(j, pane) {
+  if (j.lastEventSeq && j.lastEventSeq < TERM.lastEventSeq) return;
+  // 空闲快照已包含完成的回复，忙碌时仍需回放本轮增量。
+  if (!j.busy && j.lastEventSeq) {
+    TERM.lastEventSeq = j.lastEventSeq;
+    TERM.live = null;
+  }
   TERM.dshBase = Array.isArray(j && j.messages)
     ? j.messages.map((m, i) => dshMessage(m, pane, i))
     : [];
@@ -499,7 +507,7 @@ function applyDshState(j, pane) {
     state.permCurrent = mode;
     try { ui.paintPerm?.(); } catch {}
   }
-  const recentSend = Date.now() - (TERM.lastSendAt || 0) <= 3000;
+  const recentSend = j.lastEventSeq == null && Date.now() - (TERM.lastSendAt || 0) <= 3000;
   const next = (j && j.busy) ? 'working'
     : (recentSend && state.termPane && state.termPane.status === 'working' ? 'working' : 'idle');
   setBusy(next === 'working');
@@ -523,8 +531,12 @@ async function loadDshState(pane, gen) {
 
 function handleDshEvent(ev, pane, gen) {
   if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+  TERM.streamRetryCount = 0;
   if (!ev || ev.type === 'ping') return;
-  TERM.streamRetryCount = 0;   // 真正收到事件才算连上，清零退避计数
+  if (Number.isSafeInteger(ev.seq)) {
+    if (ev.seq <= TERM.lastEventSeq) return;
+    TERM.lastEventSeq = ev.seq;
+  }
   if (!TERM.live) TERM.live = { text: '', tools: [] };
   const t = ev.type;
   if (t === 'text') {
@@ -593,6 +605,21 @@ function startDshStream(pane, gen) {
   if (TERM.streamCtrl) return;
   const ctrl = new AbortController();
   TERM.streamCtrl = ctrl;
+  let watchdog;
+  function resetWatchdog() {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => {
+      if (TERM.streamCtrl !== ctrl) return;
+      if (document.hidden) return resetWatchdog();
+      TERM.streamCtrl = null;
+      ctrl.abort();
+      state.stream = 'offline';
+      refreshChrome();
+      scheduleDshReconnect(pane, gen);
+    }, 45000);
+  }
+  ctrl.signal.addEventListener('abort', () => clearTimeout(watchdog), { once: true });
+  resetWatchdog();
   TERM.refresh = () => {
     // 手动刷新是用户主动动作：清零退避计数并立即重开流
     TERM.streamRetryCount = 0;
@@ -601,7 +628,10 @@ function startDshStream(pane, gen) {
       TERM.streamRetryTimer = null;
     }
     loadDshState(pane, gen).catch(() => {});
-    if (dshPaneCurrent(pane, gen) && !TERM.streamCtrl) startDshStream(pane, gen);
+    if (!dshPaneCurrent(pane, gen)) return;
+    TERM.streamCtrl?.abort();
+    TERM.streamCtrl = null;
+    startDshStream(pane, gen);
   };
   fetch('/agents/dsh/stream?pane=' + encodeURIComponent(pane), {
     headers: headersFor(false),
@@ -610,7 +640,7 @@ function startDshStream(pane, gen) {
   })
     .then(async (r) => {
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      if (gen !== TERM.gen) { try { ctrl.abort(); } catch {} return; }
+      if (TERM.streamCtrl !== ctrl || gen !== TERM.gen) { try { ctrl.abort(); } catch {} return; }
       state.stream = 'open';
       refreshChrome();
       const reader = r.body.getReader();
@@ -618,7 +648,8 @@ function startDshStream(pane, gen) {
       let buf = '';
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || TERM.streamCtrl !== ctrl) break;
+        resetWatchdog();
         buf += dec.decode(value, { stream: true });
         let i;
         while ((i = buf.indexOf('\n')) >= 0) {
@@ -633,7 +664,9 @@ function startDshStream(pane, gen) {
       // 网络异常或服务端提前断开：统一交给 finally 里的退避重连，不在这里刷 toast
     })
     .finally(() => {
-      if (TERM.streamCtrl === ctrl) TERM.streamCtrl = null;
+      clearTimeout(watchdog);
+      if (TERM.streamCtrl !== ctrl) return;
+      TERM.streamCtrl = null;
       if (gen === TERM.gen) loadDshState(pane, gen).catch(() => {});
       if (!ctrl.signal.aborted && dshPaneCurrent(pane, gen)) {
         state.stream = 'offline';
@@ -830,6 +863,7 @@ function startChatPoll(pane, gen) {
 
 function startDsh(pane, gen) {
   if (state.termPane) state.termPane.kind = 'dsh';
+  rememberSession(state.sessionId, 'terminal', { paneId: pane, kind: 'dsh', title: state.sessionTitle, cwd: state.sessionCwd });
   startDshStream(pane, gen);
   startSnapshotPoll(pane, gen);
 }
@@ -856,6 +890,7 @@ function openTerminalSession(paneId, meta = {}) {
   state.sending = false;
   state.sessionGen++;
   state.sessionId = 'term:' + paneId;
+  rememberSession(state.sessionId, 'terminal', { paneId, kind, title: meta.title, cwd: meta.cwd });
   state.sessionTitle = meta.title || nativeTitle || kind || '终端';
   state.sessionCwd = meta.cwd || '';
   state.termPane = {
@@ -901,28 +936,22 @@ function openTerminalSession(paneId, meta = {}) {
   // 的终端时立刻误报「已完成」；首次状态是 blocked 时只建卡，也不发通知。
 
   (async () => {
-    if (kind === 'dsh') {
-      try {
-        await loadDshState(paneId, gen);
-      } catch (e) {
-        if (gen === TERM.gen) toast('读取终端会话失败：' + (e.message || e));
-      }
-      if (gen !== TERM.gen) return;
-      startDsh(paneId, gen);
+    // 列表快照不一定标出 DSH，先探一次真实状态。
+    let result, error;
+    try { result = await loadDshState(paneId, gen); } catch (e) { error = e; }
+    if (gen !== TERM.gen) return;
+    if (meta.restoring && ([401, 403, 410].includes(error?.status) ||
+        (kind === 'dsh' && (error?.status === 404 || result?.exists === false)))) {
+      rememberSession(null);
+      cleanupTerminalSession(true);
+      state.view = 'list';
+      render();
       return;
     }
-    // 列表快照不一定带得出 DSH：先探一次 /dsh/state，存在就按 DSH 接。
-    try {
-      const j = await fetchJson('/agents/dsh/state?pane=' + encodeURIComponent(paneId));
-      if (gen !== TERM.gen) return;
-      if (j && j.exists) {
-        applyDshState(j, paneId);
-        startDsh(paneId, gen);
-        return;
-      }
-    } catch {}
-    if (gen !== TERM.gen) return;
-    startNonDsh(paneId, gen);
+    if (result?.exists || kind === 'dsh') {
+      if (error && !meta.restoring) toast('读取终端会话失败：' + (error.message || error));
+      startDsh(paneId, gen);
+    } else startNonDsh(paneId, gen);
   })();
 }
 
@@ -942,6 +971,7 @@ function cleanupTerminalSession(clearPane = false) {
   clearInterval(TERM.statusPoll);
   TERM.statusPoll = null;
   TERM.refresh = null;
+  TERM.lastEventSeq = 0;
   TERM.dshBase = [];
   TERM.live = null;
   TERM.localSent = [];
@@ -963,7 +993,7 @@ function cleanupTerminalSession(clearPane = false) {
   }
 }
 
-async function sendTerminalMessage(text) {
+async function sendTerminalMessage(text, clientMessageId = uuid()) {
   const t = state.termPane;
   const msg = String(text || '').trim();
   if (!t || !msg) return false;
@@ -993,6 +1023,7 @@ async function sendTerminalMessage(text) {
         method: 'POST',
         body: JSON.stringify({
           pane,
+          clientMessageId,
           text: msg,
           cwd: state.sessionCwd || '',
           // 旧版 bridge 会忽略未知字段；新版据此在下一轮 dsh 进程上生效
@@ -1005,7 +1036,7 @@ async function sendTerminalMessage(text) {
       if (!target) throw new Error('这个终端还没有可对话的 Agent');
       await fetchJson('/agents/prompt', {
         method: 'POST',
-        body: JSON.stringify({ pane, target, text: msg }),
+        body: JSON.stringify({ pane, target, text: msg, clientMessageId }),
       });
     }
     if (gen !== TERM.gen) return true;
@@ -1014,7 +1045,10 @@ async function sendTerminalMessage(text) {
     TERM.lastSendAt = Date.now();
     setBusy(true);
     setTermStatus('working');
-    if (t.kind === 'dsh') startDshStream(pane, gen);
+    if (t.kind === 'dsh') {
+      startDshStream(pane, gen);
+      loadDshState(pane, gen).catch(() => {});
+    }
     refreshChrome();
     paint();
     return true;
@@ -1056,6 +1090,7 @@ function clearTerminalError() {
 // 只清当前页面的消息展示，不关闭 bridge 里的远端终端 / DSH 进程。
 function clearTerminalMessages() {
   if (!state.termPane) return;
+  TERM.lastEventSeq = 0;
   TERM.dshBase = [];
   TERM.live = null;
   TERM.localSent = [];

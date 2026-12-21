@@ -67,7 +67,7 @@ const DSH_MAX_CONCURRENT = 1;
 const DSH_TIMEOUT_MS = 5 * 60 * 1000;
 const dshChildren = new Map(); // pane -> { child, timer, stopped }
 const dshQueue = [];
-const dshTurns = new Map(); // pane -> { events: [], subs: Set<res> }
+const dshTurns = new Map(); // pane -> { seq, events: [], subs: Set<res> }
 let dshRunning = 0;
 
 // `dsh --profile headless` natively accepts these presets. Keep the allow-list
@@ -82,14 +82,17 @@ function dshPermissionOf(entry) {
   return normDshPermission(entry && entry.permissionMode) || DSH_DEFAULT_PERMISSION;
 }
 
+const acceptedDsh = new Map();
+
 function dshTurnState(pane) {
   let t = dshTurns.get(pane);
-  if (!t) { t = { events: [], subs: new Set() }; dshTurns.set(pane, t); }
+  if (!t) { t = { seq: Date.now() * 1000, events: [], subs: new Set() }; dshTurns.set(pane, t); }
   return t;
 }
 function dshEmit(pane, ev) {
   if (!pane) return;
   const t = dshTurnState(pane);
+  ev = { ...ev, seq: ++t.seq };
   t.events.push(ev);
   if (t.events.length > 500) t.events.shift();
   const line = JSON.stringify(ev) + "\n";
@@ -792,7 +795,7 @@ const server = http.createServer(async (req, res) => {
       const pane = url.searchParams.get("pane") || "";
       const e = dshStore[pane];
       if (!e) return send(res, 200, JSON.stringify({ exists: false }));
-      return send(res, 200, JSON.stringify({ exists: true, pane, sessionId: e.sessionId || "", cwd: e.cwd || "", busy: !!e.busy, error: e.error || "", permissionMode: dshPermissionOf(e), messages: (e.messages || []).slice(-200) }));
+      return send(res, 200, JSON.stringify({ exists: true, pane, lastEventSeq: dshTurns.get(pane)?.seq || 0, sessionId: e.sessionId || "", cwd: e.cwd || "", busy: !!e.busy, error: e.error || "", permissionMode: dshPermissionOf(e), messages: (e.messages || []).slice(-200) }));
     }
     if (req.method === "GET" && url.pathname === "/dsh/stream") {
       const pane = url.searchParams.get("pane") || "";
@@ -835,6 +838,17 @@ const server = http.createServer(async (req, res) => {
       }
       const e = dshStore[body.pane];
       if (!e) return send(res, 404, JSON.stringify({ error: "dsh not started in this pane" }));
+      const id = body.clientMessageId;
+      const key = typeof id === "string" && id ? JSON.stringify([body.pane, id]) : null;
+      if (key) {
+        const now = Date.now();
+        for (const [k, v] of acceptedDsh) {
+          if (v.until > now) break;
+          acceptedDsh.delete(k);
+        }
+        const hit = acceptedDsh.get(key);
+        if (hit) return send(res, 200, hit.result);
+      }
       if (e.busy) return send(res, 409, JSON.stringify({ error: "busy" }));
       const perm = normDshPermission(body.permissionMode);
       if (perm) e.permissionMode = perm;
@@ -845,7 +859,12 @@ const server = http.createServer(async (req, res) => {
       const entry = e;
       dshTurnState(body.pane).events = [];
       enqueueDsh(entry, body.text, body.pane);
-      return send(res, 200, JSON.stringify({ ok: true, busy: true, permissionMode: dshPermissionOf(e) }));
+      const result = JSON.stringify({ ok: true, busy: true, permissionMode: dshPermissionOf(e) });
+      if (key) {
+        acceptedDsh.set(key, { until: Date.now() + 300000, result });
+        if (acceptedDsh.size > 1000) acceptedDsh.delete(acceptedDsh.keys().next().value);
+      }
+      return send(res, 200, result);
     }
     if (req.method === "POST" && url.pathname === "/dsh/permission") {
       const body = JSON.parse((await readBody(req)) || "{}");

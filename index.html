@@ -1371,7 +1371,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v285';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v287';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -1417,7 +1417,7 @@ return { registerHooks, createWorkspaceAt, downloadHostFile, loadFiles, loadMess
 // === src/core/config.js ===
 const __m1 = (() => {
 
-const LS = { token:'dsh.token', inst:'dsh.inst', collapsed:'dsh.collapsed', draft:'dsh.draft', mode:'dsh.mode', lanBase:'dsh.lanBase', lanPort:'dsh.lanPort', lanName:'dsh.lanName' };
+const LS = { lastSession:'dsh.lastSession', token:'dsh.token', inst:'dsh.inst', collapsed:'dsh.collapsed', draft:'dsh.draft', mode:'dsh.mode', lanBase:'dsh.lanBase', lanPort:'dsh.lanPort', lanName:'dsh.lanName' };
 
 // 本地缓存：先出内容再拉新（弱网/离线时至少能看到上次的样子）
 
@@ -1508,7 +1508,24 @@ const MIME_BY_EXT = {
 const SPEECH_HOLD_KEY = 'dsh.speech.hold';
 
 const SPEECH_AUTO_KEY = 'dsh.speech.auto';
-return { ALWAYS_DONE_KEY, CACHE_KEYS, CACHE_SCHEMA, CACHE_V2, CACHE_V2_MIGRATED_KEY, CACHE_V2_WIPE_KEY, FALLBACK_COMMANDS, IDB_LIMITS, IDB_NAME, IDB_STORE, IDB_VERSION, IMG_EXT, LS, MIME_BY_EXT, PDF_EXT, PUSH_DEVICE_KEY, READ_LS, SKIN_KEY, SPEECH_AUTO_KEY, SPEECH_HOLD_KEY, TEXTY_EXT, THEME_KEY, VIDEO_EXT, isIOS };
+
+function rememberSession(sessionId, type, meta = {}) {
+  try {
+    if (!sessionId) localStorage.removeItem(LS.lastSession);
+    else localStorage.setItem(LS.lastSession, JSON.stringify({ sessionId, type, ...meta, at: Date.now() }));
+  } catch {}
+}
+
+function readLastSession() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LS.lastSession));
+    if (typeof saved?.sessionId === 'string' && saved.sessionId && saved.at &&
+        ['host', 'acp', 'terminal'].includes(saved.type)) return saved;
+  } catch {}
+  rememberSession(null);
+  return null;
+}
+return { rememberSession, readLastSession, ALWAYS_DONE_KEY, CACHE_KEYS, CACHE_SCHEMA, CACHE_V2, CACHE_V2_MIGRATED_KEY, CACHE_V2_WIPE_KEY, FALLBACK_COMMANDS, IDB_LIMITS, IDB_NAME, IDB_STORE, IDB_VERSION, IMG_EXT, LS, MIME_BY_EXT, PDF_EXT, PUSH_DEVICE_KEY, READ_LS, SKIN_KEY, SPEECH_AUTO_KEY, SPEECH_HOLD_KEY, TEXTY_EXT, THEME_KEY, VIDEO_EXT, isIOS };
 })();
 
 // === src/core/state.js ===
@@ -4817,8 +4834,9 @@ return { downloadHostFile, hydrateAttachments, openFileCard, openHostPath, split
 
 // === src/features/terminal-session.js ===
 const __m21 = (() => {
+const { rememberSession } = __m1;
 const { paint, paintSession, render } = __m0;
-const { state, ui } = __m2;
+const { state, ui, uuid } = __m2;
 const { toast } = __m4;
 const { syncBadge } = __m8;
 
@@ -4828,6 +4846,7 @@ const { syncBadge } = __m8;
 
 const TERM = {
   gen: 0,
+  lastEventSeq: 0,
   streamCtrl: null,     // /agents/dsh/stream 的 AbortController
   streamRetryTimer: null, // 流断线后的重连定时器
   streamRetryCount: 0,    // 连续重连次数（连上并收到事件后清零）
@@ -5302,6 +5321,12 @@ function syncDshMessages() {
 }
 
 function applyDshState(j, pane) {
+  if (j.lastEventSeq && j.lastEventSeq < TERM.lastEventSeq) return;
+  // 空闲快照已包含完成的回复，忙碌时仍需回放本轮增量。
+  if (!j.busy && j.lastEventSeq) {
+    TERM.lastEventSeq = j.lastEventSeq;
+    TERM.live = null;
+  }
   TERM.dshBase = Array.isArray(j && j.messages)
     ? j.messages.map((m, i) => dshMessage(m, pane, i))
     : [];
@@ -5318,7 +5343,7 @@ function applyDshState(j, pane) {
     state.permCurrent = mode;
     try { ui.paintPerm?.(); } catch {}
   }
-  const recentSend = Date.now() - (TERM.lastSendAt || 0) <= 3000;
+  const recentSend = j.lastEventSeq == null && Date.now() - (TERM.lastSendAt || 0) <= 3000;
   const next = (j && j.busy) ? 'working'
     : (recentSend && state.termPane && state.termPane.status === 'working' ? 'working' : 'idle');
   setBusy(next === 'working');
@@ -5342,8 +5367,12 @@ async function loadDshState(pane, gen) {
 
 function handleDshEvent(ev, pane, gen) {
   if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+  TERM.streamRetryCount = 0;
   if (!ev || ev.type === 'ping') return;
-  TERM.streamRetryCount = 0;   // 真正收到事件才算连上，清零退避计数
+  if (Number.isSafeInteger(ev.seq)) {
+    if (ev.seq <= TERM.lastEventSeq) return;
+    TERM.lastEventSeq = ev.seq;
+  }
   if (!TERM.live) TERM.live = { text: '', tools: [] };
   const t = ev.type;
   if (t === 'text') {
@@ -5412,6 +5441,21 @@ function startDshStream(pane, gen) {
   if (TERM.streamCtrl) return;
   const ctrl = new AbortController();
   TERM.streamCtrl = ctrl;
+  let watchdog;
+  function resetWatchdog() {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => {
+      if (TERM.streamCtrl !== ctrl) return;
+      if (document.hidden) return resetWatchdog();
+      TERM.streamCtrl = null;
+      ctrl.abort();
+      state.stream = 'offline';
+      refreshChrome();
+      scheduleDshReconnect(pane, gen);
+    }, 45000);
+  }
+  ctrl.signal.addEventListener('abort', () => clearTimeout(watchdog), { once: true });
+  resetWatchdog();
   TERM.refresh = () => {
     // 手动刷新是用户主动动作：清零退避计数并立即重开流
     TERM.streamRetryCount = 0;
@@ -5420,7 +5464,10 @@ function startDshStream(pane, gen) {
       TERM.streamRetryTimer = null;
     }
     loadDshState(pane, gen).catch(() => {});
-    if (dshPaneCurrent(pane, gen) && !TERM.streamCtrl) startDshStream(pane, gen);
+    if (!dshPaneCurrent(pane, gen)) return;
+    TERM.streamCtrl?.abort();
+    TERM.streamCtrl = null;
+    startDshStream(pane, gen);
   };
   fetch('/agents/dsh/stream?pane=' + encodeURIComponent(pane), {
     headers: headersFor(false),
@@ -5429,7 +5476,7 @@ function startDshStream(pane, gen) {
   })
     .then(async (r) => {
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      if (gen !== TERM.gen) { try { ctrl.abort(); } catch {} return; }
+      if (TERM.streamCtrl !== ctrl || gen !== TERM.gen) { try { ctrl.abort(); } catch {} return; }
       state.stream = 'open';
       refreshChrome();
       const reader = r.body.getReader();
@@ -5437,7 +5484,8 @@ function startDshStream(pane, gen) {
       let buf = '';
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || TERM.streamCtrl !== ctrl) break;
+        resetWatchdog();
         buf += dec.decode(value, { stream: true });
         let i;
         while ((i = buf.indexOf('\n')) >= 0) {
@@ -5452,7 +5500,9 @@ function startDshStream(pane, gen) {
       // 网络异常或服务端提前断开：统一交给 finally 里的退避重连，不在这里刷 toast
     })
     .finally(() => {
-      if (TERM.streamCtrl === ctrl) TERM.streamCtrl = null;
+      clearTimeout(watchdog);
+      if (TERM.streamCtrl !== ctrl) return;
+      TERM.streamCtrl = null;
       if (gen === TERM.gen) loadDshState(pane, gen).catch(() => {});
       if (!ctrl.signal.aborted && dshPaneCurrent(pane, gen)) {
         state.stream = 'offline';
@@ -5649,6 +5699,7 @@ function startChatPoll(pane, gen) {
 
 function startDsh(pane, gen) {
   if (state.termPane) state.termPane.kind = 'dsh';
+  rememberSession(state.sessionId, 'terminal', { paneId: pane, kind: 'dsh', title: state.sessionTitle, cwd: state.sessionCwd });
   startDshStream(pane, gen);
   startSnapshotPoll(pane, gen);
 }
@@ -5675,6 +5726,7 @@ function openTerminalSession(paneId, meta = {}) {
   state.sending = false;
   state.sessionGen++;
   state.sessionId = 'term:' + paneId;
+  rememberSession(state.sessionId, 'terminal', { paneId, kind, title: meta.title, cwd: meta.cwd });
   state.sessionTitle = meta.title || nativeTitle || kind || '终端';
   state.sessionCwd = meta.cwd || '';
   state.termPane = {
@@ -5720,28 +5772,22 @@ function openTerminalSession(paneId, meta = {}) {
   // 的终端时立刻误报「已完成」；首次状态是 blocked 时只建卡，也不发通知。
 
   (async () => {
-    if (kind === 'dsh') {
-      try {
-        await loadDshState(paneId, gen);
-      } catch (e) {
-        if (gen === TERM.gen) toast('读取终端会话失败：' + (e.message || e));
-      }
-      if (gen !== TERM.gen) return;
-      startDsh(paneId, gen);
+    // 列表快照不一定标出 DSH，先探一次真实状态。
+    let result, error;
+    try { result = await loadDshState(paneId, gen); } catch (e) { error = e; }
+    if (gen !== TERM.gen) return;
+    if (meta.restoring && ([401, 403, 410].includes(error?.status) ||
+        (kind === 'dsh' && (error?.status === 404 || result?.exists === false)))) {
+      rememberSession(null);
+      cleanupTerminalSession(true);
+      state.view = 'list';
+      render();
       return;
     }
-    // 列表快照不一定带得出 DSH：先探一次 /dsh/state，存在就按 DSH 接。
-    try {
-      const j = await fetchJson('/agents/dsh/state?pane=' + encodeURIComponent(paneId));
-      if (gen !== TERM.gen) return;
-      if (j && j.exists) {
-        applyDshState(j, paneId);
-        startDsh(paneId, gen);
-        return;
-      }
-    } catch {}
-    if (gen !== TERM.gen) return;
-    startNonDsh(paneId, gen);
+    if (result?.exists || kind === 'dsh') {
+      if (error && !meta.restoring) toast('读取终端会话失败：' + (error.message || error));
+      startDsh(paneId, gen);
+    } else startNonDsh(paneId, gen);
   })();
 }
 
@@ -5761,6 +5807,7 @@ function cleanupTerminalSession(clearPane = false) {
   clearInterval(TERM.statusPoll);
   TERM.statusPoll = null;
   TERM.refresh = null;
+  TERM.lastEventSeq = 0;
   TERM.dshBase = [];
   TERM.live = null;
   TERM.localSent = [];
@@ -5782,7 +5829,7 @@ function cleanupTerminalSession(clearPane = false) {
   }
 }
 
-async function sendTerminalMessage(text) {
+async function sendTerminalMessage(text, clientMessageId = uuid()) {
   const t = state.termPane;
   const msg = String(text || '').trim();
   if (!t || !msg) return false;
@@ -5812,6 +5859,7 @@ async function sendTerminalMessage(text) {
         method: 'POST',
         body: JSON.stringify({
           pane,
+          clientMessageId,
           text: msg,
           cwd: state.sessionCwd || '',
           // 旧版 bridge 会忽略未知字段；新版据此在下一轮 dsh 进程上生效
@@ -5824,7 +5872,7 @@ async function sendTerminalMessage(text) {
       if (!target) throw new Error('这个终端还没有可对话的 Agent');
       await fetchJson('/agents/prompt', {
         method: 'POST',
-        body: JSON.stringify({ pane, target, text: msg }),
+        body: JSON.stringify({ pane, target, text: msg, clientMessageId }),
       });
     }
     if (gen !== TERM.gen) return true;
@@ -5833,7 +5881,10 @@ async function sendTerminalMessage(text) {
     TERM.lastSendAt = Date.now();
     setBusy(true);
     setTermStatus('working');
-    if (t.kind === 'dsh') startDshStream(pane, gen);
+    if (t.kind === 'dsh') {
+      startDshStream(pane, gen);
+      loadDshState(pane, gen).catch(() => {});
+    }
     refreshChrome();
     paint();
     return true;
@@ -5875,6 +5926,7 @@ function clearTerminalError() {
 // 只清当前页面的消息展示，不关闭 bridge 里的远端终端 / DSH 进程。
 function clearTerminalMessages() {
   if (!state.termPane) return;
+  TERM.lastEventSeq = 0;
   TERM.dshBase = [];
   TERM.live = null;
   TERM.localSent = [];
@@ -6174,9 +6226,10 @@ async function resolvePaneCwd(paneId) {
 
 function loadTermAgents() {
   const tk = termToken();
-  if (!tk || termAgents.loading) return;
+  if (!tk) return;
+  if (termAgents.loading) return termAgents.request;
   termAgents.loading = true;
-  fetch('/agents/snapshot', { headers: { Authorization: 'Bearer ' + tk } })
+  return termAgents.request = fetch('/agents/snapshot', { headers: { Authorization: 'Bearer ' + tk } })
     .then((r) => {
       if (r.status === 401) { const e = new Error('HTTP 401'); e.status = 401; throw e; }
       return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status));
@@ -6191,6 +6244,7 @@ function loadTermAgents() {
       if (state.view === 'list') render();
       // 概览异步补：不阻塞列表首屏，拿到一条就节流重绘一次
       void loadTermSummaries(items);
+      return items;
     })
     .catch((e) => {
       if (e && e.status === 401) { termAgents.authErr = true; termAgents.items = []; }
@@ -9309,6 +9363,7 @@ return { cancelQueueEdit, pruneCards, pushCard, queueOpen, queueState, renderCar
 
 // === src/features/sync.js ===
 const __m32 = (() => {
+const { rememberSession } = __m1;
 const { paint, paintSession, render } = __m0;
 const { isTermSession, state, ui } = __m2;
 const { clearLocalCaches, readMsgCache, saveListCache, saveMsgCache } = __m5;
@@ -9361,6 +9416,7 @@ async function refreshAll(force=false) {
     // 会话页正停在底部看最新回复：摘要刷新后立刻把这轮标已读
     if (state.view === 'session' && document.visibilityState === 'visible'
       && ui && ui.sessionId === state.sessionId && ui.atBottom) markSessionSeen(state.sessionId);
+    return state.sessions;
   } catch (e) {
     if (['device-revoked','device-expired','unauthorized'].includes(e.code)) {
       state.token = ''; clearLocalCaches(); render();
@@ -9391,7 +9447,7 @@ function currentSession(sid, gen) {
   return state.view === 'session' && state.sessionId === sid && state.sessionGen === gen;
 }
 
-function openSession(s) {
+function openSession(s, restoring = false) {
   const sid = s.sessionId, gen = ++state.sessionGen;
   state.live?.close();
   state.live = null;
@@ -9405,6 +9461,7 @@ function openSession(s) {
   state.view = 'session';
   state.sending = false;
   state.sessionId = s.sessionId;
+  rememberSession(sid, isAcpSession(sid) ? 'acp' : 'host', { title: s.title, cwd: s.cwd });
   state.sessionTitle = s.title || '(无标题)';
   state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0; state.stream = 'idle';
   resetSteps();   // 切会话必须清空过程进度，别把上一个会话的步骤串过来
@@ -9434,8 +9491,15 @@ function openSession(s) {
   }
   // 先取完消息拿到正确的 lastSeq，再订阅流：否则 lastSeq=0 会把历史帧（含旧审批）整体回放一遍
   // force=true：打开会话（包括从通知点进来）一律落到最新一条，别停在历史位置
-  loadMessages(true).then(() => {
+  loadMessages(true).then(error => {
     if (!currentSession(sid, gen)) return;
+    if (restoring && [401, 403, 404, 410].includes(error?.status)) {
+      rememberSession(null);
+      clearInterval(state.poll);
+      state.view = 'list';
+      render();
+      return;
+    }
     loadModel(); subscribeSession();
     // 图片/代码块加载后高度会变，再补两次贴底
     requestAnimationFrame(() => { if (currentSession(sid, gen) && ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; });
@@ -9512,7 +9576,7 @@ async function loadMessages(force=false, sidOverride=null) {
         }
       }
       if (state.view === 'session') paintSession(force ? { scroll:'bottom' } : {});
-    } catch (e) { console.warn('acp messages', e); }
+    } catch (e) { console.warn('acp messages', e); return e; }
     return;
   }
   const tok = state.token;
@@ -9552,7 +9616,7 @@ async function loadMessages(force=false, sidOverride=null) {
     }
     // 新回复已经渲染出来，且人就在底部：本地水位立即推进，回列表不再亮未读
     if (state.view === 'session' && state.sessionId === sid && ui && ui.atBottom) markSessionSeen(sid);
-  } catch (e) { console.warn('messages', e); }
+  } catch (e) { console.warn('messages', e); return e; }
 }
 
 
@@ -12077,6 +12141,7 @@ return { renderNewSession };
 
 // === src/views/session.js ===
 const __m38 = (() => {
+const { rememberSession } = __m1;
 const { render } = __m0;
 const { isTermSession, isDesktopRunning, resetUi, state, ui, uuid } = __m2;
 const { copyText, decorateCodeCopies, el } = __m3;
@@ -12287,10 +12352,14 @@ function paint() {
 }
 
 
+// 独立于消息轮询和编辑器，失败时保留原始发送参数。
+const failedSends = new Map();
+
 function renderSession(wrap) {
   if (state.rec) cancelVoiceInput();
   const termMode = isTerminalSession();
   const leave = () => {
+    rememberSession(null);
     try { state.live && state.live.close(); } catch {}
     clearInterval(state.poll);
     cleanupTerminalSession(true);
@@ -12788,46 +12857,59 @@ function renderSession(wrap) {
   }
 
 
-  async function send() {
+  const failures = el('div', { style:'max-height:20vh;overflow:auto' });
+  function paintFailures() {
+    failures.replaceChildren();
+    for (const item of failedSends.values()) {
+      if (item.sid !== sid) continue;
+      const label = [item.text, ...item.atts.map(a => a.name || '附件')].join(' ');
+      failures.append(el('div', { style:'display:flex;align-items:center;gap:8px' },
+        el('span', { style:'flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis', text:'发送失败 · ' + label, title:label }),
+        el('button', { class:'btn', text:'重试', onclick: () => send(item) }),
+        el('button', { class:'ico', title:'移除失败消息', text:'×', onclick: () => finishSend(item, true) })));
+    }
+  }
+  function finishSend(item, ok) {
+    if (ok) {
+      failedSends.delete(item.clientMessageId);
+      for (const a of item.atts) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+    } else failedSends.set(item.clientMessageId, item);
+    if (state.sessionId === sid) ui.paintFailures?.();
+  }
+
+  async function send(retry) {
     if (!current()) return;
     const sendTitle = state.sessionTitle;
     if (!sid) return;
-    if (takeoverLocked) return;   // F6：未接管时输入框只读，发送入口也一起挡住
+    if (takeoverLocked || state.sending || (!retry && sendBtn.disabled)) return;
+    if (isTerminalSession() && state.busy) return;
     const sameSession = () => current() && ui.ta === ta;
-
-    // 终端会话：不走宿主 session/send，也没有附件上传；文本交给 /agents/*
-    if (isTerminalSession()) {
-      const plain = getText().trim();
-      if (!plain || sendBtn.disabled) return;
-      if (state.speaking) stopSpeak();
-      state.autoReadPending = false;
-      state.sending = true;
-      syncSendDisabled();
+    const item = retry || { sid, text: getText().trim(), atts: state.pending.slice(), clientMessageId: uuid() };
+    const { text, atts, clientMessageId } = item;
+    if (!text && !atts.length) return;
+    if (state.speaking) stopSpeak();
+    state.autoReadPending = false;
+    state.sending = true;
+    syncSendDisabled();
+    if (!retry) {
       clearText();
       saveDraft(sid, '');
-      const ok = await sendTerminalMessage(plain);
+    }
+    function detachUploads() {
+      if (retry || !atts.length || !current()) return;
+      state.pending = state.pending.filter(a => !atts.includes(a));
+      if (sameSession()) renderAttach();
+    }
+    if (isTerminalSession()) {
+      const ok = await sendTerminalMessage(text, clientMessageId);
+      finishSend(item, ok);
       if (state.sessionGen === gen) state.sending = false;
-      if (!ok && !sameSession()) {
-        if (!getDrafts()[sid]) saveDraft(sid, plain);
-      } else if (!ok && !getText()) {
-        ta.textContent = plain;
-        saveDraft(sid, plain);
+      if (sameSession()) {
         syncInputButtons();
-        try { caretToEnd(); ta.focus(); } catch {}
-      } else if (sameSession() && !getText()) {
-        try { ta.blur(); } catch {}
+        if (ok && !getText()) ta.blur();
       }
-      if (sameSession()) syncInputButtons();
       return;
     }
-
-    const text = getText().trim();
-    const atts = state.pending.slice();
-    if ((!text && !atts.length) || sendBtn.disabled) return;
-    if (state.speaking) stopSpeak();   // 发新消息时自动停朗读，不叠两路声音
-    state.autoReadPending = false;     // 用户又发了，上一轮回复不再自动读
-    state.sending = true;
-    sendBtn.disabled = true;
 
     // 先把还没上传的附件传掉（此时才产生 uploadId，不会过期）
     const acpAtts = [];
@@ -12855,14 +12937,17 @@ function renderSession(wrap) {
       } catch (e) {
         a.uploading = false;
         if (state.sessionGen === gen) state.sending = false;
-        if (sameSession()) { renderAttach(); syncInputButtons(); toast('附件上传失败：' + (e.message || e)); }
-        else { if (!getDrafts()[sid]) saveDraft(sid, text); toast('附件上传失败（原会话）：' + (e.message || e)); }
-        return;   // 中止发送，内容与附件都还留在原地
+        detachUploads();
+        finishSend(item, false);
+        if (sameSession()) syncInputButtons();
+        toast('附件上传失败：' + (e.message || e));
+        return;
       }
       a.uploading = false;
       if (sameSession()) renderAttach();
     }
 
+    detachUploads();
     const blocks = [];
     const notes = [];
     for (const a of atts) {
@@ -12876,45 +12961,31 @@ function renderSession(wrap) {
     if (sameSession()) {
       state.messages.push(tmp);
       paintSession({ scroll:'bottom' });
-      if (getText().trim() === text) clearText();
-      state.pending = [];
-      renderAttach();
     }
-    if (sameSession()) saveDraft(sid, getText());
-    else if (getDrafts()[sid]?.trim() === text) saveDraft(sid, '');
 
     try {
       if (isAcpSession(sid)) {
         await acpSend(sid, fullText, acpAtts);
       } else {
         await api('/api/mobile/v1/session/send', { method:'POST', body: {
-          sessionId: sid, content: blocks, clientMessageId: uuid(),
+          sessionId: sid, content: blocks, clientMessageId,
         }});
       }
+      finishSend(item, true);
       if (sameSession()) {
         markBusy(true);
         await loadMessages(false, sid);
-        // 发完就收键盘：多数人是发完去读回复，不是连发
-        try { ta.blur(); } catch {}
+        if (!getText()) ta.blur();
       } else {
         toast('已发送到「' + (sendTitle || '原会话') + '」');
       }
     } catch (e) {
-      // 失败时只恢复原会话的界面；用户已切走就不要污染当前会话
+      finishSend(item, false);
       if (sameSession()) {
         state.messages = state.messages.filter(m => m.id !== tmp.id);
-        // 发送失败要把内容和附件还回去：网络抖一下不该把用户打的东西吞掉
-        const hasNewInput = !!getText();
-        if (text && !hasNewInput) { ta.textContent = text; saveDraft(sid, text); try { caretToEnd(); } catch {}; syncInputButtons(); }
-        state.pending = atts;
-        renderAttach();
         paintSession();
-        toast('发送失败：' + String(e.message || e) + (hasNewInput ? '（已保留新输入）' : '（内容已保留）'));
-        try { ta.focus(); } catch {}
-      } else {
-        if (text && !getDrafts()[sid]) saveDraft(sid, text);
-        toast('发送失败（原会话）：' + String(e.message || e));
       }
+      toast('发送失败：' + String(e.message || e));
     } finally {
       if (state.sessionGen === gen) state.sending = false;
       if (sameSession()) syncInputButtons();
@@ -13199,6 +13270,7 @@ function renderSession(wrap) {
 
   const dock = el('div', { class:'dock' },
     slashBox,
+    failures,
     attach,
     qDock,
     editBar,
@@ -13245,7 +13317,8 @@ function renderSession(wrap) {
     try { new ResizeObserver(syncDockH).observe(dock); } catch {}
   }
 
-  resetUi({ flushDraft, sessionId: sid, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
+  paintFailures();
+  resetUi({ paintFailures, flushDraft, sessionId: sid, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
     qDock, editBar, takeoverBar, paintTakeover, takeoverLocked,
@@ -15072,7 +15145,7 @@ return { openGit, renderGit };
 // === src/main.js ===
 (() => {
 const { registerHooks } = __m0;
-const { CACHE_V2, LS } = __m1;
+const { CACHE_V2, LS, readLastSession, rememberSession } = __m1;
 const { isTermSession, state, ui } = __m2;
 const { el, root, showFatal } = __m3;
 const { toast } = __m4;
@@ -15086,7 +15159,8 @@ const { openFileDrawer } = __m15;
 const { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } = __m16;
 const { downloadHostFile, openHostPath } = __m20;
 const { loadTermAgents, newTerminal, openTerminal, termAgents, termToken } = __m22;
-const { acpToken } = __m23;
+const { openTerminalSession } = __m21;
+const { acpToken, loadAcpTasks } = __m23;
 const { cancelVoiceInput, primeSpeech, stopSpeak } = __m24;
 const { paintProg } = __m25;
 const { loadStopSummary } = __m26;
@@ -15286,10 +15360,40 @@ if ('serviceWorker' in navigator) {
 }
 
 
+async function restoreLastSession(saved, hostList) {
+  if (!saved || state.view !== 'list' || state.sessionGen) return;
+  const { type, sessionId, paneId } = saved;
+  let target;
+  if (type === 'terminal') {
+    const panes = await loadTermAgents();
+    if (paneId && sessionId === 'term:' + paneId) target = panes?.find(p => p.paneId === paneId);
+  } else {
+    const sessions = type === 'acp' ? await loadAcpTasks() : await hostList;
+    if (type !== 'acp' || !state.acpError) target = sessions?.find(s => s.sessionId === sessionId);
+    if (type === 'acp' && target) {
+      const task = state.acpAllTasks?.find(t => t.id === target.acpTaskId);
+      if (task?.archived || task?.archived_at || task?.workflow_status === 'archived') target = null;
+    }
+  }
+  // 等列表时可能已收到通知，或用户已经自己选过会话。
+  if (state.view !== 'list' || state.sessionGen) return;
+  if (!target || target.archived || target.archivedAt || target.isArchived || target.deleted || target.accessible === false ||
+      ['archived', 'deleted', 'forbidden', 'invalid'].includes(target.status)) {
+    rememberSession(null);
+    return;
+  }
+  if (type === 'terminal') {
+    openTerminalSession(paneId, { ...target, title: saved.title || target.label, kind: target.kind || saved.kind, restoring: true });
+  } else openSession(target, true);
+}
+
 (async () => {
   // ?preview=<port> 是 F13 准备阶段「自动 reload 一次」带回来的恢复标记。
   // 先消费掉：读端口 + 清参数，之后由 openPortPreview 直接重进准备流程。
   const resumePreview = consumePreviewResume();
+  const wantSid = resumePreview ? '' : new URLSearchParams(location.search).get('session');
+  const saved = resumePreview || wantSid ? null : readLastSession();
+  let hostList;
   // 本地开发：只有在没有凭据、且确实在本机时才尝试 dev-token.json
   // （放线上会白等一个 404 往返，首屏被拖慢）
   const isLocalDev = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
@@ -15334,7 +15438,8 @@ if ('serviceWorker' in navigator) {
     state.booted = true;
     consumePendingOpenSoon();                      // 冷启动点通知：多次重试读便条
     consumePendingOpenWatch();                     // 前台点通知也兜住（2 秒轮询便条）
-    refreshAll().catch(() => {}).then(() => { consumePendingOpen(); });
+    hostList = refreshAll(saved?.type === 'host');
+    hostList.then(() => consumePendingOpen());
     subscribeDevice();
     if (state.mode === 'auto') applyNetMode({ silent: true }).catch(() => {});
     pushHeartbeat();
@@ -15343,7 +15448,6 @@ if ('serviceWorker' in navigator) {
     // preview 优先于 ?session=：reload 标记只带 preview，且下面 session 分支会跳过。
     if (resumePreview && !state.view.startsWith('preview')) openPortPreview(resumePreview);
     // 从通知点进来会带 ?session=<id>（浏览器场景），等列表加载完再跳
-    const wantSid = resumePreview ? '' : new URLSearchParams(location.search).get('session');
     if (wantSid) {
       setTimeout(() => {
         const s = state.sessions.find(x => x.sessionId === wantSid);
@@ -15352,6 +15456,7 @@ if ('serviceWorker' in navigator) {
       }, 900);
     }
   }
+  if (saved && !(state.token && await consumePendingOpen())) await restoreLastSession(saved, hostList);
 })();
 
 
