@@ -416,6 +416,11 @@
   if (PCOMPOSER) document.getElementById('agp').classList.add('pcomposer');
 
   let pane = null;
+  let paneGen = 0, paneCtrl = new AbortController();
+  function paneGuard() {
+    const id = pane, gen = paneGen;
+    return () => pane === id && paneGen === gen;
+  }
   let snap = null;
   let lastText = '';
   let busy = false;
@@ -481,8 +486,9 @@
   function conn(ok, text) { $('#dot').classList.toggle('on', !!ok); $('#conn').textContent = text; }
 
   function api(path, opt = {}) {
-    const o = { ...opt, headers: { ...(opt.headers || {}), Authorization: 'Bearer ' + token } };
+    const o = { signal: paneCtrl.signal, ...opt, headers: { ...(opt.headers || {}), Authorization: 'Bearer ' + token } };
     return fetch(BASE + path, o).then(async (r) => {
+      o.signal.throwIfAborted();
       if (r.status === 401) { gate(true); throw new Error('token 无效'); }
       if (!r.ok) throw new Error((await r.text()).slice(0, 240) || ('HTTP ' + r.status));
       return r;
@@ -534,15 +540,19 @@
   }
 
   async function load() {
+    const before = paneGuard();
     const r = await api('/snapshot');
     const j = await r.json();
+    if (!before()) return;
     snap = (j.result && j.result.snapshot) || null;
     if (!snap) throw new Error('snapshot 解析失败');
     if (!pane && prefPane && panes().some((p) => p.pane_id === prefPane)) pane = prefPane;
     if (!pane && panes().length) pane = panes()[0].pane_id;
+    const current = paneGuard();
     renderNav();
     const me = panes().find((p) => p.pane_id === pane);
     await loadDsh();
+    if (!current()) return;
     if (EMBED && !forceTerm && !currentAgent() && !dshActive() && viewMode === 'term' && autoChatPane !== pane) {
       autoChatPane = pane;
       viewMode = 'chat';
@@ -558,11 +568,13 @@
   }
 
   async function loadDsh() {
+    const current = paneGuard();
     if (!pane) { dshState = null; return; }
     try {
       const r = await api('/dsh/state?pane=' + encodeURIComponent(pane));
-      dshState = await r.json();
-    } catch { dshState = null; }
+      const next = await r.json();
+      if (current()) dshState = next;
+    } catch { if (current()) dshState = null; }
   }
 
   function renderNav() {
@@ -605,7 +617,22 @@
     if (pane) sel.value = pane;
   }
 
-  function select(id) { if (!id) return; pane = id; lastText = ''; chatSig = ''; load().catch(() => {}); tick(); if (viewMode === 'chat') chatTick(); }
+  function select(id) {
+    if (!id) return;
+    paneGen++;
+    paneCtrl.abort();
+    paneCtrl = new AbortController();
+    stopDshStream();
+    stopStartClock();
+    pane = id;
+    dshState = startErr = null;
+    startingKind = lastText = chatSig = '';
+    startingAt = 0;
+    $('#out').textContent = $('#chat').textContent = '';
+    load().catch(() => {});
+    tick();
+    if (viewMode === 'chat') chatTick();
+  }
 
   function renderBlocked(me) {
     const a = currentAgent();
@@ -629,10 +656,12 @@
   }
 
   async function tick() {
+    const current = paneGuard();
     if (!pane || busy) return;
     try {
       const r = await api('/pane?id=' + encodeURIComponent(pane) + '&lines=220');
       const t = await r.text();
+      if (!current()) return;
       const out = $('#out');
       const near = out.scrollHeight - out.scrollTop - out.clientHeight < 48;
       out.textContent = t || '（无输出）';
@@ -640,7 +669,7 @@
       lastText = t;
       conn(true, '已连接 · ' + pane);
       renderBlocked();
-    } catch (e) { conn(false, e.message); }
+    } catch (e) { if (current()) conn(false, e.message); }
   }
 
   function fmtClock(t) {
@@ -754,8 +783,10 @@
   }
 
   async function chatTick() {
+    const current = paneGuard();
     if (!pane || viewMode !== 'chat') return;
     await loadDsh();
+    if (!current()) return;
     const a = chatAgent();
     const box = $('#chat');
     if (dshActive()) { startErr = null; renderDsh(); conn(true, '运行中 · ' + pane); return; }
@@ -772,6 +803,7 @@
     try {
       const r = await api('/chat?pane=' + encodeURIComponent(pane) + '&limit=200');
       const j = await r.json();
+      if (!current()) return;
       if (j.fallback === 'pane') {
         const pt = j.paneText || '';
         const sent = localSentByPane.get(pane) || [];
@@ -786,6 +818,7 @@
       if (sig !== chatSig) { chatSig = sig; renderChat(msgs, meta.who); }
       conn(true, '已连接 · ' + (a.name || a.agent || pane));
     } catch (e) {
+      if (!current()) return;
       if (/401/.test(String(e.message))) return;
       box.replaceChildren(E('div', { class: 'chatempty' }, '读取对话失败：' + e.message));
     }
@@ -830,16 +863,20 @@
     stopDshStream();
     dshLive = { text: '', tools: [], status: '', startedAt: Date.now(), error: '' };
     dshCtrl = new AbortController();
+    const ctrl = dshCtrl, samePane = paneGuard();
+    const current = () => samePane() && ctrl === dshCtrl;
     startDshClock();
     renderDshLive();
     fetch(BASE + '/dsh/stream?pane=' + encodeURIComponent(pane), { headers: { Authorization: 'Bearer ' + token }, signal: dshCtrl.signal })
       .then(async (r) => {
+        if (!current()) return;
         if (!r.ok) throw new Error('stream HTTP ' + r.status);
         const reader = r.body.getReader();
         const dec = new TextDecoder();
         let buf = '';
         while (true) {
           const { value, done } = await reader.read();
+          if (!current()) return;
           if (done) break;
           buf += dec.decode(value, { stream: true });
           let i;
@@ -847,15 +884,16 @@
             const line = buf.slice(0, i).trim();
             buf = buf.slice(i + 1);
             if (!line) continue;
+            if (!current()) return;
             try { onDshEvent(JSON.parse(line)); } catch {}
           }
         }
       })
       .catch((e) => {
-        if (/abort/i.test(String(e))) return;
+        if (!current() || /abort/i.test(String(e))) return;
         toast('流断开：' + e.message);
       })
-      .finally(() => { stopDshClock(); if (dshLive) { dshLive.status = ''; renderDshLive(); } });
+      .finally(() => { if (!current()) return; stopDshClock(); if (dshLive) { dshLive.status = ''; renderDshLive(); } });
   }
   function onDshEvent(ev) {
     if (!dshLive) return;
@@ -920,8 +958,10 @@
     if (near) box.scrollTop = box.scrollHeight;
   }
   async function stopDsh() {
+    const current = paneGuard();
     if (!pane) return;
-    try { await api('/dsh/stop', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane }) }); } catch (e) { toast(e.message); }
+    try { await api('/dsh/stop', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane }) }); } catch (e) { if (!current()) return; toast(e.message); }
+    if (!current()) return;
     stopDshStream();
     chatTick();
   }
@@ -1017,6 +1057,7 @@
   }
 
   async function startDsh() {
+    const current = paneGuard();
     if (!pane || startingKind) return;
     startErr = null;
     startingKind = 'dsh';
@@ -1024,14 +1065,17 @@
     renderLauncher();
     try {
       await api('/dsh/start', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane }) });
+      if (!current()) return;
       startingKind = '';
       startingAt = 0;
       toast('DSH 已就绪，直接说话');
       viewMode = 'chat';
       localStorage.setItem('agents.view', 'chat');
       await load();
+      if (!current()) return;
       renderView();
     } catch (e) {
+      if (!current()) return;
       startingKind = '';
       startingAt = 0;
       startErr = { kind: 'dsh', msg: e.message || String(e) };
@@ -1058,6 +1102,7 @@
   }
 
   async function send(override) {
+    const current = paneGuard();
     const text = (typeof override === 'string' ? override : taText()).trim();
     if (!text || !pane) return;
     taClear();
@@ -1065,36 +1110,42 @@
       if (dshActive()) {
         try {
           await api('/dsh/send', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane, text }) });
+          if (!current()) return;
           startDshStream();
-        } catch (e) { toast(e.message); taSet(text); }
+        } catch (e) { if (!current()) return; toast(e.message); if (!taText()) taSet(text); }
         return;
       }
       const a = chatAgent();
       if (!a) { toast('请先选择启动方式'); taSet(text); return; }
       try {
         await api('/prompt', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ target: a.name || a.agent, text }) });
+        if (!current()) return;
         const list = localSentByPane.get(pane) || [];
         list.push({ role: 'user', text, time: new Date().toISOString() });
         if (list.length > 50) list.shift();
         localSentByPane.set(pane, list);
         chatSig = '';
         await chatTick();
-      } catch (e) { toast(e.message); taSet(text); }
+      } catch (e) { if (!current()) return; toast(e.message); if (!taText()) taSet(text); }
       return;
     }
     try {
       await api('/send', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane, text, enter: true }) });
+      if (!current()) return;
       await tick();
-    } catch (e) { toast(e.message); taSet(text); }
+      if (!current()) return;
+    } catch (e) { if (!current()) return; toast(e.message); if (!taText()) taSet(text); }
   }
 
   async function key(k) {
+    const current = paneGuard();
     if (!pane) return;
-    try { await api('/keys', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane, keys: [k] }) }); await tick(); }
-    catch (e) { toast(e.message); }
+    try { await api('/keys', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane, keys: [k] }) }); if (current()) await tick(); }
+    catch (e) { if (!current()) return; toast(e.message); }
   }
 
   async function startAgent(kind = 'claude') {
+    const current = paneGuard();
     if (!pane || startingKind) return;
     startErr = null;
     startingKind = kind;
@@ -1105,8 +1156,10 @@
     const label = kindLabel(kind);
     try {
       await api('/agent/start', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane, kind }) });
+      if (!current()) return;
       toast(label + ' 已启动');
     } catch (e) {
+      if (!current()) return;
       const msg = String((e && e.message) || e);
       if (/agent_not_ready/.test(msg)) {
         toast(label + ' 正在启动，若停在登录/信任提示可切终端查看');
@@ -1115,12 +1168,12 @@
         toast('启动失败：' + msg);
       }
     } finally {
-      startingKind = '';
-      startingAt = 0;
-      stopStartClock();
+      if (current()) { startingKind = ''; startingAt = 0; stopStartClock(); }
     }
     await load().catch(() => {});
+    if (!current()) return;
     await tick();
+    if (!current()) return;
     chatSig = '';
     if (viewMode === 'chat') chatTick();
   }
@@ -1132,6 +1185,7 @@
   }
 
   async function createSiblingTab(startKind) {
+    const current = paneGuard();
     closeNewChatSheet();
     const me = panes().find((p) => p.pane_id === pane) || {};
     const cwd = me.cwd || (dshState && dshState.cwd) || '';
@@ -1145,44 +1199,45 @@
         body: JSON.stringify({ cwd, startKind }),
       });
       const j = await r.json();
+      if (!current()) return;
       if (j.startErr) toast('终端已创建，但启动失败：' + j.startErr);
       else toast('已新开 ' + label);
       if (j.paneId) {
-        pane = j.paneId;
-        lastText = '';
-        chatSig = '';
-        startErr = null;
+        select(j.paneId);
         viewMode = 'chat';
         localStorage.setItem('agents.view', 'chat');
         postParent({ type: 'agents-pane-changed', paneId: j.paneId });
-        await load();
         renderView();
       }
-    } catch (e) { toast('新建失败：' + e.message); }
+    } catch (e) { if (!current()) return; toast('新建失败：' + e.message); }
   }
 
   async function endCurrentChat() {
+    const current = paneGuard();
     closeNewChatSheet();
     if (!pane) return;
     if (dshActive()) {
       try {
         await api('/dsh/close', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane }) });
+        if (!current()) return;
         dshState = null;
         chatSig = '';
         startErr = null;
         await load();
+        if (!current()) return;
         renderView();
         toast('已结束，请选择启动方式');
-      } catch (e) { toast(e.message); }
+      } catch (e) { if (!current()) return; toast(e.message); }
       return;
     }
     const a = currentAgent();
     if (a) {
       try {
         await api('/send', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane, text: '/exit', enter: true }) });
+        if (!current()) return;
         toast('已发送 /exit，退出后回到启动页');
-        setTimeout(() => { load().catch(() => {}); chatTick(); }, 1200);
-      } catch (e) { toast(e.message); }
+        setTimeout(() => { if (!current()) return; load().catch(() => {}); chatTick(); }, 1200);
+      } catch (e) { if (!current()) return; toast(e.message); }
     }
   }
 
@@ -1276,10 +1331,12 @@
     started = true;
     gate(false);
     renderView();
+    const gen = paneGen;
     load().then(() => {
+      if (gen !== paneGen) return;
       tick();
       if (viewMode === 'chat') chatTick();
-    }).catch((e) => conn(false, e.message));
+    }).catch((e) => { if (gen === paneGen) conn(false, e.message); });
     setInterval(tick, 1500);
     setInterval(() => { if (viewMode === 'chat') chatTick(); }, 2000);
     setInterval(() => { if (viewMode === 'chat' && dshActive()) chatTick(); }, 1500);

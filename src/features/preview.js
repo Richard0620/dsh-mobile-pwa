@@ -1215,7 +1215,13 @@ function readyPage(p) {
   frameUi = { stage, warn, frameWrap, diag, diagList: diag.querySelector('.dl'), veil, gest, ctl, backCtl };
 
   // 早期就把 listener 挂上：子资源 error 在 load 之前就发生，晚挂会漏
+  const probeDeadline = Date.now() + 15000;
   frameProbe = setInterval(() => {
+    if (Date.now() >= probeDeadline) {
+      clearInterval(frameProbe);
+      frameProbe = 0;
+      return;
+    }
     const doc = safeDoc(frame);
     if (doc && doc !== frameDoc) bindFrameDoc(doc);
   }, 50);

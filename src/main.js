@@ -1,6 +1,6 @@
 import { registerHooks } from './core/bus.js';
 import { CACHE_V2, LS } from './core/config.js';
-import { state, ui } from './core/state.js';
+import { isTermSession, state, ui } from './core/state.js';
 import { el, root, showFatal } from './core/dom.js';
 import { toast } from './core/toast.js';
 import { idbInit, readListCache } from './core/cache.js';
@@ -39,6 +39,7 @@ function render() {
   if (state.view !== 'session') { stopSpeak(); cancelVoiceInput(); }
   // 离开预览（切视图 / 被别处跳走）时把 iframe、监听器和 resume 标记一起拆掉
   if (state.view !== 'preview') disposePreview();
+  ui.flushDraft?.();
   root.replaceChildren();
   if (!hasAnyAuth() || state.view === 'pair') return renderPair();
   try {
@@ -97,6 +98,7 @@ registerHooks({
   renderList,
   repaintSessionKeepingScroll,
   subscribeDevice,
+  subscribeSession,
   toast,
 });
 
@@ -280,19 +282,20 @@ if ('serviceWorker' in navigator) {
 })();
 
 
-document.addEventListener('visibilitychange', () => {
-  // F2：切后台/锁屏时停朗读、收掉录音（iOS 也会自己中断，这里保证状态一致）
+document.addEventListener('visibilitychange', async () => {
   if (document.hidden) { stopSpeak(); cancelVoiceInput(); return; }
+  const live = state.live;
   if (state.token) {
-    (async () => {
-      // 回前台先确认通道：从公司网络回到家、或手机刚连上 Wi-Fi，都靠这一下切过去
-      try { await applyNetMode(); } catch {}
-      consumePendingOpenSoon();                      // 冷启动点通知：多次重试读便条
-      refreshAll().catch(() => {}).then(() => { consumePendingOpen(); });
-      syncBadge();
-      pushHeartbeat();
-      if (state.view === 'session' && !state.termPane) { loadMessages(); subscribeSession(); }
-    })();
+    try { await applyNetMode(); } catch {}
+    consumePendingOpenSoon();
+    refreshAll().catch(() => {}).then(() => { consumePendingOpen(); });
+    syncBadge();
+    pushHeartbeat();
+  }
+  // 换网时 applyNetMode 已重建宿主会话流并拉取消息。
+  if (state.live === live && state.view === 'session' && !isTermSession(state.sessionId)) {
+    loadMessages(true);
+    subscribeSession();
   }
 });
 

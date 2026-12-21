@@ -1,5 +1,5 @@
 import { render } from '../core/bus.js';
-import { isDesktopRunning, resetUi, state, ui, uuid } from '../core/state.js';
+import { isTermSession, isDesktopRunning, resetUi, state, ui, uuid } from '../core/state.js';
 import { copyText, decorateCodeCopies, el } from '../core/dom.js';
 import { toast } from '../core/toast.js';
 import { dayKeyOf, fmtDayLabel, fmtExactTime, fmtMsgTime, fmtTok, getDrafts, isVideoFile, isVideoName, saveDraft } from '../core/format.js';
@@ -257,8 +257,8 @@ function renderSession(wrap) {
     if (!metabar) return;
     if (isTerminalSession()) {
       const t = state.termPane;
-      const st = t.status;
-      const label = st === 'working' ? '运行中' : st === 'blocked' ? '等你确认' : '空闲';
+      const st = state.stream === 'offline' ? 'offline' : t.status;
+      const label = st === 'offline' ? '离线，重连中…' : st === 'working' ? '运行中' : st === 'blocked' ? '等你确认' : '空闲';
       metabar.style.display = '';
       metabar.replaceChildren(
         el('span', { class: st === 'working' ? 'run' : '', text: label }),
@@ -301,11 +301,15 @@ function renderSession(wrap) {
     parts.push(el('span', { text: `${s.turns || 0} 轮 · ${s.steps || 0} 步` }));
     for (const p of parts) metabar.append(p);
   }
+  const sid = state.sessionId, gen = state.sessionGen;
+  const current = () => state.view === 'session' && state.sessionId === sid && state.sessionGen === gen;
   async function loadSessionStats() {
-    if (isTerminalSession()) return;   // 终端会话不请求宿主 /session/stats
+    if (!current()) return;
+    if (isTermSession(sid)) return;   // 终端会话不请求宿主 /session/stats
     if (isAcpSession(state.sessionId)) return;
     try {
-      const r = await api('/api/mobile/v1/session/stats?sessionId=' + encodeURIComponent(state.sessionId));
+      const r = await api('/api/mobile/v1/session/stats?sessionId=' + encodeURIComponent(sid));
+      if (!current()) return;
       const p = r.projections || {};
       state.sessStats = p.sessionStats || null;
       const cp = p.contextPressure || null;
@@ -327,7 +331,7 @@ function renderSession(wrap) {
         maxOutput: (ct && ct.maxOutputTokens) || null,
         breakdown: (ct && ct.current) || null,
       };
-    } catch { state.sessStats = null; state.ctxInfo = null; }
+    } catch { if (!current()) return; state.sessStats = null; state.ctxInfo = null; }
     paintMeta();
   }
   paintMeta();
@@ -474,17 +478,24 @@ function renderSession(wrap) {
 
     show([]);
   }
+  function flushDraft() {
+    clearTimeout(ta._ht);
+    if (!ta._dt) return;
+    clearTimeout(ta._dt);
+    ta._dt = null;
+    saveDraft(sid, getText());
+  }
   ta.addEventListener('input', () => {
     updateHints();
     syncInputButtons();
     clearTimeout(ta._ht);
     ta._ht = setTimeout(updateHints, 260);   // 兜底：等异步列表回来后再刷一次
     clearTimeout(ta._dt);
-    ta._dt = setTimeout(() => saveDraft(state.sessionId, getText()), 400);
+    ta._dt = setTimeout(flushDraft, 400);
   });
   ta.addEventListener('keyup', () => updateHints());
   // 恢复未发送的草稿
-  const draft = getDrafts()[state.sessionId];
+  const draft = getDrafts()[sid];
   if (draft) ta.textContent = draft;
   const sendBtn = el('button', { class:'send', text:'↑', onclick: () => send() });
 
@@ -551,10 +562,10 @@ function renderSession(wrap) {
     if (rec.cancelled || !String(rec.transcript || '').trim()) {
       // 取消 / 没识别出字：把输入框还给用户原来的内容
       ta.textContent = rec.base || '';
-      saveDraft(state.sessionId, getText());
+      saveDraft(sid, getText());
     } else {
       applyVoiceText(rec);
-      saveDraft(state.sessionId, getText());
+      saveDraft(sid, getText());
       // 2026-11-25 用户决策：松手**不自动发送**——识别结果只落进输入框，留给用户改完再按 ↑。
       try { ta.focus(); caretToEnd(); } catch {}
     }
@@ -699,11 +710,11 @@ function renderSession(wrap) {
 
 
   async function send() {
-    const sid = state.sessionId;
+    if (!current()) return;
     const sendTitle = state.sessionTitle;
     if (!sid) return;
     if (takeoverLocked) return;   // F6：未接管时输入框只读，发送入口也一起挡住
-    const sameSession = () => state.view === 'session' && state.sessionId === sid && ui.sessionId === sid;
+    const sameSession = () => current() && ui.ta === ta;
 
     // 终端会话：不走宿主 session/send，也没有附件上传；文本交给 /agents/*
     if (isTerminalSession()) {
@@ -716,13 +727,15 @@ function renderSession(wrap) {
       clearText();
       saveDraft(sid, '');
       const ok = await sendTerminalMessage(plain);
-      state.sending = false;
-      if (!ok && sameSession()) {
+      if (state.sessionGen === gen) state.sending = false;
+      if (!ok && !sameSession()) {
+        if (!getDrafts()[sid]) saveDraft(sid, plain);
+      } else if (!ok && !getText()) {
         ta.textContent = plain;
         saveDraft(sid, plain);
         syncInputButtons();
         try { caretToEnd(); ta.focus(); } catch {}
-      } else if (sameSession()) {
+      } else if (sameSession() && !getText()) {
         try { ta.blur(); } catch {}
       }
       if (sameSession()) syncInputButtons();
@@ -761,9 +774,10 @@ function renderSession(wrap) {
           a.file = null;
         }
       } catch (e) {
-        a.uploading = false; state.sending = false;
-        if (sameSession()) { renderAttach(); toast('附件上传失败：' + (e.message || e)); }
-        else { saveDraft(sid, text); toast('附件上传失败（原会话）：' + (e.message || e)); }
+        a.uploading = false;
+        if (state.sessionGen === gen) state.sending = false;
+        if (sameSession()) { renderAttach(); syncInputButtons(); toast('附件上传失败：' + (e.message || e)); }
+        else { if (!getDrafts()[sid]) saveDraft(sid, text); toast('附件上传失败（原会话）：' + (e.message || e)); }
         return;   // 中止发送，内容与附件都还留在原地
       }
       a.uploading = false;
@@ -783,11 +797,12 @@ function renderSession(wrap) {
     if (sameSession()) {
       state.messages.push(tmp);
       paintSession({ scroll:'bottom' });
-      clearText();
+      if (getText().trim() === text) clearText();
       state.pending = [];
       renderAttach();
     }
-    saveDraft(sid, '');
+    if (sameSession()) saveDraft(sid, getText());
+    else if (getDrafts()[sid]?.trim() === text) saveDraft(sid, '');
 
     try {
       if (isAcpSession(sid)) {
@@ -810,18 +825,19 @@ function renderSession(wrap) {
       if (sameSession()) {
         state.messages = state.messages.filter(m => m.id !== tmp.id);
         // 发送失败要把内容和附件还回去：网络抖一下不该把用户打的东西吞掉
-        if (text) { ta.textContent = text; saveDraft(sid, text); try { caretToEnd(); } catch {}; syncInputButtons(); }
+        const hasNewInput = !!getText();
+        if (text && !hasNewInput) { ta.textContent = text; saveDraft(sid, text); try { caretToEnd(); } catch {}; syncInputButtons(); }
         state.pending = atts;
         renderAttach();
         paintSession();
-        toast('发送失败：' + String(e.message || e) + '（内容已保留）');
+        toast('发送失败：' + String(e.message || e) + (hasNewInput ? '（已保留新输入）' : '（内容已保留）'));
         try { ta.focus(); } catch {}
       } else {
-        if (text) saveDraft(sid, text);
+        if (text && !getDrafts()[sid]) saveDraft(sid, text);
         toast('发送失败（原会话）：' + String(e.message || e));
       }
     } finally {
-      state.sending = false;
+      if (state.sessionGen === gen) state.sending = false;
       if (sameSession()) syncInputButtons();
     }
   }
@@ -1150,7 +1166,7 @@ function renderSession(wrap) {
     try { new ResizeObserver(syncDockH).observe(dock); } catch {}
   }
 
-  resetUi({ sessionId: state.sessionId, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
+  resetUi({ flushDraft, sessionId: sid, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
     qDock, editBar, takeoverBar, paintTakeover, takeoverLocked,
@@ -1276,6 +1292,7 @@ function attachMsgActions(node, text, ts) {
   const disarm = () => { if (lp) { clearTimeout(lp); lp = null; } };
   node.addEventListener('touchstart', arm, { passive: true });
   node.addEventListener('touchend', disarm, { passive: true });
+  node.addEventListener('touchcancel', disarm, { passive: true });
   node.addEventListener('touchmove', disarm, { passive: true });
   node.addEventListener('contextmenu', (e) => { e.preventDefault(); openMsgMenu(text, ts); });
   return node;

@@ -1,6 +1,6 @@
-import { loadMessages, paintConnPills, refreshAll, subscribeDevice } from './bus.js';
+import { loadMessages, paintConnPills, refreshAll, subscribeDevice, subscribeSession } from './bus.js';
 import { LS } from './config.js';
-import { state } from './state.js';
+import { isTermSession, state } from './state.js';
 import { toast } from './toast.js';
 import { api } from './api.js';
 
@@ -96,11 +96,17 @@ async function ensureHostLan(timeout = 8000) {
 }
 
 async function probeCandidates(list) {
-  const probed = await Promise.all(list.map((b) =>
-    probeHealth(b, 1500).then((p) => ({ base: b, ...p }))));
-  const reachable = probed.filter((p) => p.ok).sort((a, b) => (a.ms || 0) - (b.ms || 0));
-  const firstError = (probed.find((p) => p && p.error && !/^HTTP /.test(p.error)) || probed.find((p) => p && p.error) || {}).error || '';
-  return { best: reachable[0] || null, firstError };
+  try {
+    const best = await Promise.any(list.map(async base => {
+      const result = await probeHealth(base, 1500);
+      if (!result.ok) throw result.error;
+      return { base, ...result };
+    }));
+    return { best, firstError: '' };
+  } catch ({ errors }) {
+    const firstError = errors.find(e => e && !/^HTTP /.test(e)) || errors.find(Boolean) || '';
+    return { best: null, firstError };
+  }
 }
 
 async function resolveNetMode() {
@@ -161,11 +167,14 @@ async function applyNetMode({ silent = false } = {}) {
   if (r.base === before) return r;
   if (!state.booted) return r;
   if (!silent) toast(r.base ? `已切到局域网直连${r.ms ? ' · ' + r.ms + 'ms' : ''}` : '已切回中转');
-  try { state.live?.close(); } catch {}
   try { state.device?.close(); } catch {}
   subscribeDevice();
   refreshAll(true);
-  if (state.view === 'session' && !state.termPane) loadMessages();
+  const sid = state.sessionId;
+  if (state.view === 'session' && sid && !isTermSession(sid) && !sid.startsWith('acp:')) {
+    subscribeSession();
+    loadMessages(true);
+  }
   return r;
 }
 

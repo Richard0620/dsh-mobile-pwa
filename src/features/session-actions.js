@@ -474,11 +474,13 @@ async function reloadApp() {
 // 下拉刷新：PWA 独立模式下浏览器不给，只能自己实现
 
 async function loadModel() {
+  const sid = state.sessionId, gen = state.sessionGen;
   try {
     if (isAcpSession(state.sessionId)) loadQuota().catch(() => {});
     const r = isAcpSession(state.sessionId)
       ? await acpTaskMeta(state.sessionId)
       : await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
+    if (state.sessionId !== sid || state.sessionGen !== gen) return;
     state.modelGroups = r.groups || [];
     state.modelMeta = r.current || null;
     let label = null;
