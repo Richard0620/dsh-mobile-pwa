@@ -20,6 +20,7 @@ export function openFileDrawer(...args) { return _hooks.openFileDrawer(...args);
 export function openGit(...args) { return _hooks.openGit(...args); }
 export function openHostPath(...args) { return _hooks.openHostPath(...args); }
 export function openNewSessionSheet(...args) { return _hooks.openNewSessionSheet(...args); }
+export function openTerminalSession(...args) { return _hooks.openTerminalSession(...args); }
 export function openSession(...args) { return _hooks.openSession(...args); }
 export function openStats(...args) { return _hooks.openStats(...args); }
 export function paint(...args) { return _hooks.paint(...args); }

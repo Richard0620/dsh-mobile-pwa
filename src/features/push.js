@@ -1,10 +1,20 @@
-import { openSession, reloadApp } from '../core/bus.js';
+import { openTerminalSession, openSession, reloadApp } from '../core/bus.js';
 import { ALWAYS_DONE_KEY, PUSH_DEVICE_KEY } from '../core/config.js';
 import { state, uuid } from '../core/state.js';
 import { toast } from '../core/toast.js';
 import { api } from '../core/api.js';
 import { openSheet } from '../components/sheet.js';
 import { openInfoBox } from '../components/chrome.js';
+
+export function openPushSession(sessionId) {
+  if (sessionId.startsWith('term:')) {
+    if (state.view !== 'session' || state.sessionId !== sessionId)
+      openTerminalSession(sessionId.slice(5), { kind: 'dsh', title: '终端 DSH' });
+    return;
+  }
+  openSession(state.sessions.find(x => x.sessionId === sessionId)
+    || { sessionId, title: '(来自通知)' });
+}
 
 async function consumePendingOpen() {
   try {
@@ -20,9 +30,7 @@ async function consumePendingOpen() {
       await c.delete(new Request('./__pending-open'));
       return false;
     }
-    const s = state.sessions.find(x => x.sessionId === j.sessionId)
-      || { sessionId: j.sessionId, title: '(来自通知)' };
-    openSession(s);
+    openPushSession(j.sessionId);
     // push 跳转发生在布局/视口还没稳定时，补量两次高度，避免输入框停在屏幕中间
     setTimeout(() => { try { window.__syncViewport && window.__syncViewport(); } catch {} }, 80);
     setTimeout(() => { try { window.__syncViewport && window.__syncViewport(); } catch {} }, 500);

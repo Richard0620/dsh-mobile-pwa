@@ -203,6 +203,29 @@ function dshTurn(entry, text, pane, onEvent) {
   });
 }
 
+const notifyFile = join(dirname(DSH_CHAT_FILE), "notify-pref.json");
+let notifyEnabled = true;
+try { notifyEnabled = JSON.parse(readFileSync(notifyFile, "utf8")).enabled !== false; } catch {}
+
+async function notifyDshDone(job, message, failed) {
+  if (!notifyEnabled || job.notified) return;
+  job.notified = true;
+  try {
+    const { url, secret } = JSON.parse(readFileSync(join(MAIN_DSH_HOME, "webpush.json"), "utf8"));
+    if (typeof url !== "string" || !url.trim() || typeof secret !== "string" || !secret.trim()) return;
+    const sessionId = "term:" + job.pane;
+    await fetch(url, {
+      method: "POST", signal: AbortSignal.timeout(5000),
+      headers: { "content-type": "application/json", "x-push-secret": secret },
+      body: JSON.stringify({
+        sessionId, kind: failed ? "failed" : "done", tag: "dsh-done-" + sessionId + "-" + Date.now(),
+        title: "终端 DSH · " + (failed ? "失败" : "已完成"),
+        body: message.trim().slice(0, 200),
+      }),
+    });
+  } catch {} // 未配置或推送服务不可用时不影响对话
+}
+
 function drainDshQueue() {
   if (dshRunning >= DSH_MAX_CONCURRENT) return;
   const job = dshQueue.shift();
@@ -232,7 +255,9 @@ function drainDshQueue() {
       }
       job.entry.busy = false;
       saveDshStore();
-      dshEmit(job.pane, { type: "done", message: job.entry.messages[job.entry.messages.length - 1] || null });
+      const message = job.entry.messages.at(-1);
+      dshEmit(job.pane, { type: "done", message });
+      void notifyDshDone(job, message.text, !r.text || !!r.code);
     } catch (err) {
       console.error("DSH job failed", err);
       if (dshStore[job.pane] === job.entry) {
@@ -240,6 +265,7 @@ function drainDshQueue() {
         job.entry.error = "DSH job failed";
         saveDshStore();
         dshEmit(job.pane, { type: "done", message: null });
+        void notifyDshDone(job, job.entry.error, true);
       }
     } finally {
       dshRunning = Math.max(0, dshRunning - 1);
@@ -456,6 +482,23 @@ function normalizeChat(lines, limit) {
     }
   }
   return out.slice(-limit);
+}
+
+// Cache the endpoint maximum so callers can vary limit without reparsing.
+const historyCache = new Map();
+function readHistory(file, claude, limit) {
+  const { mtimeMs, size } = statSync(file);
+  let hit = historyCache.get(file);
+  if (!hit || hit.mtimeMs !== mtimeMs || hit.size !== size || hit.claude !== claude) {
+    const raw = readFileSync(file, "utf8");
+    const messages = claude ? normalizeChat(raw.split(/\r?\n/), 500)
+      : file.endsWith(".json") ? normalizeGeminiJson(raw, 500)
+      : normalizeAgyTranscript(raw.split(/\r?\n/), 500);
+    hit = { mtimeMs, size, claude, messages };
+    historyCache.set(file, hit);
+    if (historyCache.size > 32) historyCache.delete(historyCache.keys().next().value);
+  }
+  return hit.messages.slice(-limit);
 }
 
 function readBody(req, limit = 65536) {
@@ -762,17 +805,10 @@ const server = http.createServer(async (req, res) => {
           const fb = findAgyTranscriptFallback(pane, agentName, cwd);
           if (fb) { sid = fb.sid; file = fb.file; }
         }
-        if (file) {
-          const raw = readFileSync(file, "utf8");
-          messages = file.endsWith(".json") ? normalizeGeminiJson(raw, limit) : normalizeAgyTranscript(raw.split(/\r?\n/), limit);
-        }
       } else {
         file = findSessionFile(cwd, sid);
-        if (file) {
-          const raw = readFileSync(file, "utf8");
-          messages = normalizeChat(raw.split(/\r?\n/), limit);
-        }
       }
+      if (file) messages = readHistory(file, agentKind !== "agy" && agentKind !== "gemini", limit);
       if (file && (messages.length > 0 || agentKind === "claude" || !agentKind)) {
         let mtime = 0;
         try { mtime = statSync(file).mtimeMs; } catch {}
@@ -790,6 +826,14 @@ const server = http.createServer(async (req, res) => {
       if (!body.tabId) return send(res, 400, JSON.stringify({ error: "tabId required" }));
       await run(["tab", "close", body.tabId]);
       return send(res, 200, JSON.stringify({ ok: true }));
+    }
+    if (req.method === "POST" && url.pathname === "/dsh/notify-pref") {
+      const { enabled } = JSON.parse((await readBody(req)) || "{}");
+      if (typeof enabled !== "boolean") return send(res, 400, JSON.stringify({ error: "enabled must be boolean" }));
+      mkdirSync(dirname(notifyFile), { recursive: true });
+      writeFileSync(notifyFile, JSON.stringify({ enabled }));
+      notifyEnabled = enabled;
+      return send(res, 200, JSON.stringify({ enabled }));
     }
     if (req.method === "GET" && url.pathname === "/dsh/state") {
       const pane = url.searchParams.get("pane") || "";

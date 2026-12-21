@@ -1371,7 +1371,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v287';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v289';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -1397,6 +1397,7 @@ function openFileDrawer(...args) { return _hooks.openFileDrawer(...args); }
 function openGit(...args) { return _hooks.openGit(...args); }
 function openHostPath(...args) { return _hooks.openHostPath(...args); }
 function openNewSessionSheet(...args) { return _hooks.openNewSessionSheet(...args); }
+function openTerminalSession(...args) { return _hooks.openTerminalSession(...args); }
 function openSession(...args) { return _hooks.openSession(...args); }
 function openStats(...args) { return _hooks.openStats(...args); }
 function paint(...args) { return _hooks.paint(...args); }
@@ -1411,7 +1412,7 @@ function repaintSessionKeepingScroll(...args) { return _hooks.repaintSessionKeep
 function subscribeSession(...args) { return _hooks.subscribeSession(...args); }
 function subscribeDevice(...args) { return _hooks.subscribeDevice(...args); }
 function toast(...args) { return _hooks.toast(...args); }
-return { registerHooks, createWorkspaceAt, downloadHostFile, loadFiles, loadMessages, loadRoots, loadStopSummary, onFrame, openDrawer, openFileDrawer, openGit, openHostPath, openNewSessionSheet, openSession, openStats, paint, paintConnPills, paintProg, paintSession, refreshAll, reloadApp, render, renderList, repaintSessionKeepingScroll, subscribeSession, subscribeDevice, toast };
+return { registerHooks, createWorkspaceAt, downloadHostFile, loadFiles, loadMessages, loadRoots, loadStopSummary, onFrame, openDrawer, openFileDrawer, openGit, openHostPath, openNewSessionSheet, openTerminalSession, openSession, openStats, paint, paintConnPills, paintProg, paintSession, refreshAll, reloadApp, render, renderList, repaintSessionKeepingScroll, subscribeSession, subscribeDevice, toast };
 })();
 
 // === src/core/config.js ===
@@ -3798,13 +3799,23 @@ return { openFileDrawer, samePath };
 
 // === src/features/push.js ===
 const __m16 = (() => {
-const { openSession, reloadApp } = __m0;
+const { openTerminalSession, openSession, reloadApp } = __m0;
 const { ALWAYS_DONE_KEY, PUSH_DEVICE_KEY } = __m1;
 const { state, uuid } = __m2;
 const { toast } = __m4;
 const { api } = __m6;
 const { openSheet } = __m13;
 const { openInfoBox } = __m11;
+
+function openPushSession(sessionId) {
+  if (sessionId.startsWith('term:')) {
+    if (state.view !== 'session' || state.sessionId !== sessionId)
+      openTerminalSession(sessionId.slice(5), { kind: 'dsh', title: '终端 DSH' });
+    return;
+  }
+  openSession(state.sessions.find(x => x.sessionId === sessionId)
+    || { sessionId, title: '(来自通知)' });
+}
 
 async function consumePendingOpen() {
   try {
@@ -3820,9 +3831,7 @@ async function consumePendingOpen() {
       await c.delete(new Request('./__pending-open'));
       return false;
     }
-    const s = state.sessions.find(x => x.sessionId === j.sessionId)
-      || { sessionId: j.sessionId, title: '(来自通知)' };
-    openSession(s);
+    openPushSession(j.sessionId);
     // push 跳转发生在布局/视口还没稳定时，补量两次高度，避免输入框停在屏幕中间
     setTimeout(() => { try { window.__syncViewport && window.__syncViewport(); } catch {} }, 80);
     setTimeout(() => { try { window.__syncViewport && window.__syncViewport(); } catch {} }, 500);
@@ -4030,7 +4039,7 @@ function pushHeartbeat() {
     api('/push/active', { method:'POST', auth:false, body: { deviceId: pushDeviceId(), alwaysDone: alwaysDone() } }).catch(() => {});
   } catch {}
 }
-return { alwaysDone, consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, disablePush, enablePush, openPushDiag, openPushSettings, pushHeartbeat, pushHeartbeatLoop, pushStatus, setAlwaysDone };
+return { openPushSession, alwaysDone, consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, disablePush, enablePush, openPushDiag, openPushSettings, pushHeartbeat, pushHeartbeatLoop, pushStatus, setAlwaysDone };
 })();
 
 // === src/components/image-viewer.js ===
@@ -14503,6 +14512,7 @@ async function renderSubPage(wrap) {
       installing:'SW 正在激活，稍后再看' }[st] || st;
     main.append(el('div', { class:'slabel', text:'推送' }), group(
       sw('通知提醒', label, st === 'on', async () => { if (st === 'on') await disablePush(); else await enablePush(); render(); }),
+      terminalNotifySwitch(sw),
       sw('完成时总是推送', '后台跑完也推一条，不只审批', alwaysDone(), () => { setAlwaysDone(!alwaysDone()); pushHeartbeat(); render(); }),
     ));
     main.append(el('div', { class:'slabel', text:'排查' }), group(
@@ -14716,6 +14726,7 @@ function renderSettings(wrap) {
       if (facts.push === 'on') await disablePush(); else await enablePush();
       settingsFacts = null; render();
     }),
+    terminalNotifySwitch(sw),
     sw('完成时总是推送', '后台跑完也推一条，不只在等你审批时', alwaysDone(), () => {
       setAlwaysDone(!alwaysDone()); pushHeartbeat(); render();
     }),
@@ -14745,6 +14756,22 @@ function renderSettings(wrap) {
     row('退出登录', '清除本机凭据', '', () => { clearLocalCaches(); state.token = ''; state.view = 'list'; render(); }),
   ]));
   wrap.append(main);
+}
+
+
+
+function terminalNotifySwitch(makeSwitch) {
+  const key = 'dsh.termNotify';
+  const enabled = localStorage.getItem(key) !== 'false';
+  return makeSwitch('终端 DSH 完成时推送', '此桥接服务上的所有终端会话共用', enabled, () => {
+    localStorage.setItem(key, String(!enabled));
+    const token = localStorage.getItem('bridge_token');
+    fetch('/agents/dsh/notify-pref', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({ enabled: !enabled }),
+    }).then(r => { if (!r.ok) toast('终端推送设置未同步'); }).catch(() => toast('终端推送设置未同步'));
+    render();
+  });
 }
 return { renderSettings, renderSubPage };
 })();
@@ -15156,7 +15183,7 @@ const { installOfflineBar, installSwipeBack, installViewportSync } = __m9;
 const { paintConnPills, tabBar } = __m11;
 const { openDrawer, paintOpenDrawer } = __m14;
 const { openFileDrawer } = __m15;
-const { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } = __m16;
+const { openPushSession, consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } = __m16;
 const { downloadHostFile, openHostPath } = __m20;
 const { loadTermAgents, newTerminal, openTerminal, termAgents, termToken } = __m22;
 const { openTerminalSession } = __m21;
@@ -15234,6 +15261,7 @@ registerHooks({
   openHostPath,
   openNewSessionSheet,
   openSession,
+  openTerminalSession,
   openStats,
   paint,
   paintConnPills,
@@ -15352,8 +15380,7 @@ if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', (e) => {
       const d = e.data || {};
       if (d.type === 'open-session' && d.sessionId) {
-        const s = state.sessions.find(x => x.sessionId === d.sessionId);
-        openSession(s || { sessionId: d.sessionId, title: '(来自通知)' });
+        openPushSession(d.sessionId);
       }
     });
   } catch {}
@@ -15450,8 +15477,7 @@ async function restoreLastSession(saved, hostList) {
     // 从通知点进来会带 ?session=<id>（浏览器场景），等列表加载完再跳
     if (wantSid) {
       setTimeout(() => {
-        const s = state.sessions.find(x => x.sessionId === wantSid);
-        openSession(s || { sessionId: wantSid, title: '(来自通知)' });
+        openPushSession(wantSid);
         try { history.replaceState(null, '', location.pathname); } catch {}
       }, 900);
     }

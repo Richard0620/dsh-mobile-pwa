@@ -10,7 +10,7 @@
       x-dsh-instance + Authorization（iframe 发不出自定义头，中转只认实例头）。
       这一条**只影响预览前缀**：静态外壳缓存策略、/api/ /push/ /agents/ /__lan_pair
       的豁免列表全部保持原样，预览请求也绝不写缓存。详见文件下方「端口预览」一节。 */
-const CACHE = 'dsh-mobile-v288';
+const CACHE = 'dsh-mobile-v290';
 const SHELL = ['./', './index.html', './manifest.webmanifest'];
 
 const OPEN_CACHE = 'dsh-open';
@@ -312,7 +312,10 @@ self.addEventListener('notificationclick', (e) => {
     const sid = dataSid || await lookupPush(n.tag);
     await writePendingOpen(sid);
 
-    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    // 独立终端页和预览 iframe 不处理 PWA 的 open-session 消息。
+    const wins = sid.startsWith('term:') ? windows.filter(c => c.frameType !== 'nested'
+      && !new URL(c.url).pathname.startsWith('/agents/')) : windows;
     if (wins.length) {
       // App 已在（后台/前台）：聚焦并先试一次 postMessage；页面也会在回到前台时读便条
       for (const c of wins) {
@@ -324,6 +327,6 @@ self.addEventListener('notificationclick', (e) => {
       return;
     }
     // 冷启动：iOS 会按 start_url 打开 App，参数传不进去 —— 靠上面写的便条
-    try { await self.clients.openWindow('./'); } catch {}
+    try { await self.clients.openWindow(sid.startsWith('term:') ? './?session=' + encodeURIComponent(sid) : './'); } catch {}
   })());
 });
