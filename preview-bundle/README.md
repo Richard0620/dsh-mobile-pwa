@@ -103,8 +103,8 @@ curl.exe -s -i http://127.0.0.1:49849/api/mobile/v1/preview/health
 2. 丢掉 `port < 1024`（`?all=1` 也不返回，系统服务没有预览价值）；
 3. 丢掉 `blockedPorts()`：内置黑名单 + `extraBlockedPorts` + **`ctx.webServer.port`**；
 4. 同一端口 IPv4/IPv6 两条（netstat/lsof/ss 都会）只留一条，优先回环 IPv4；
-5. 探测：HEAD `/`（**0.6s**、**不跟随重定向**、非 2xx/3xx 视为不通）→ 通了且
-   `content-type` 是 HTML（或没给）再 GET 读前 4KB 抓 `<title>`（拿不到就留空，不报错）；
+5. 探测：先 HEAD `/`，拨号失败换另一环回地址。遇到 400/404/405/501 时用 GET 的 2xx/3xx 判定可用。
+   HEAD 成功且可能是 HTML 时也会 GET。最多读 4KB 提取标题，不跟随重定向，单端口共用 1s；
    并发上限 8；
 6. 排序：常见 dev 端口（3000/3001/4173/5000/5173/8000/8080/8888）按表内顺序优先，其余按端口号升序。
 
@@ -116,7 +116,7 @@ curl.exe -s -i http://127.0.0.1:49849/api/mobile/v1/preview/health
 | macOS | `lsof -nP -iTCP -sTCP:LISTEN`（退出码 1 = 没有匹配，不算失败） | lsof 的 COMMAND 列 |
 | Linux | 同上，lsof 不可用才退 `ss -ltnp` | lsof COMMAND / `ss` 的 `users:(("name",pid=…))`（无权限时留空） |
 
-所有命令共享 `scanTimeoutMs`（默认 **2s**）总预算；枚举**整体**失败（比如没装 netstat / 命令超时）
+所有命令与 HTTP 探测共享 `scanTimeoutMs`（默认 **3.5s**）总预算；枚举**整体**失败（比如没装 netstat / 命令超时）
 时返回 **HTTP 200 + `ports: []` + `enumError: "..."`**，不抛、不 5xx。
 
 ### 2.2 轻量首屏：前端可以先画缓存，再后台刷新
@@ -215,8 +215,8 @@ if (d.enumError) {
 | `extraBlockedPorts` | `[]` | 追加黑名单端口 |
 | `platform` | `process.platform` | 端口枚举用哪个平台策略（测试注入用，YAML 里一般不用写） |
 | `execFile` | `node:child_process.execFile` | 跑外部命令的函数（测试注入用，YAML 里写不了） |
-| `scanTimeoutMs` | `2000` | 一次枚举（netstat/lsof/tasklist…）的总超时预算 |
-| `probeTimeoutMs` | `600` | 单个端口 HEAD / GET 的超时 |
+| `scanTimeoutMs` | `3500` | 枚举与 HTTP 探测的总超时预算 |
+| `probeTimeoutMs` | `1000` | 单个端口 HEAD / GET 的超时 |
 | `portsCacheTtlMs` | `3000` | 端口列表缓存时长（`?refresh=1` 跳过） |
 | `probeConcurrency` | `8` | 同时探测的端口数上限 |
 
@@ -329,8 +329,8 @@ curl.exe -s -i "$base/api/mobile/v1/preview/$t/"
 - 端口枚举只看 `127.0.0.1 / 0.0.0.0 / ::1 / ::`，且 `port < 1024` 一律不返回；
   进程名在极端情况下可能为空（tasklist 超时且 PowerShell 兜底也不可用）——`pid` 仍然准确。
 - 枚举 + 探测是实打实的本机操作：本机 59 个候选（48 个不通）冷启动实测 **1.4–1.6s**
-  （netstat 与进程名查询、HTTP 探测重叠；单端口 0.6s 超时）；3s 内重复打开走缓存（~5ms）。
-  候选特别多的机器会更慢（并发上限 8、单端口 0.6s），这是刻意的限流。
+  （netstat 与进程名查询、HTTP 探测重叠；单端口 1s 超时）；3s 内重复打开走缓存（~5ms）。
+  候选特别多的机器会更慢（并发上限 8、单端口 1s），这是刻意的限流。
 - **SW 是硬依赖**：SW 未接管 / 被系统清理 / 用户注销 → 中转 404 `not found`。
 
 ## 10. 回滚

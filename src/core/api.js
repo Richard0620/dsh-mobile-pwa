@@ -10,7 +10,7 @@ function apiUrl(path) {
 // 探一发健康接口：能连通说明这条通道可用，顺便量延迟。
 // 跨域靠 lan-server 的 CORS；证书没被手机信任时这里会是 Failed to fetch，正好当作「不可用」。
 
-async function api(path, { method='GET', body, auth=true } = {}) {
+async function api(path, { method='GET', body, auth=true, logoutOn401=true } = {}) {
   const res = await fetch(apiUrl(path), {
     method,
     headers: {
@@ -25,7 +25,7 @@ async function api(path, { method='GET', body, auth=true } = {}) {
   try { data = text ? JSON.parse(text) : null; } catch {}
   if (!data || typeof data !== 'object') {
     const e = new Error(`不是 JSON 响应（HTTP ${res.status}）：${text.slice(0, 80)}`);
-    e.code = 'not-json'; throw e;
+    e.status = res.status; e.code = 'not-json'; throw e;
   }
   if (!res.ok || data.ok === false) {
     const errObj = (data && data.error) || null;
@@ -38,7 +38,7 @@ async function api(path, { method='GET', body, auth=true } = {}) {
     // 设备被吊销/凭据失效：清掉宿主 token。但终端 / 多模型有自己的凭据
     //（bridge_token / acp token），不跟着 DSH 桌面端一起失效——只提示断开，
     // 用户还停在终端页面就继续保持，别把人踢回配对页、也别打断正在跑的会话。
-    if (auth && state.token && (res.status === 401 || code === 'device-revoked')) {
+    if (auth && state.token && ((logoutOn401 && res.status === 401) || code === 'device-revoked')) {
       let bridgeTok = '';
       let acpTok = '';
       try {
