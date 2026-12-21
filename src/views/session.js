@@ -1,3 +1,4 @@
+import { rememberSession } from '../core/config.js';
 import { render } from '../core/bus.js';
 import { isTermSession, isDesktopRunning, resetUi, state, ui, uuid } from '../core/state.js';
 import { copyText, decorateCodeCopies, el } from '../core/dom.js';
@@ -208,10 +209,14 @@ function paint() {
 }
 
 
+// 独立于消息轮询和编辑器，失败时保留原始发送参数。
+const failedSends = new Map();
+
 function renderSession(wrap) {
   if (state.rec) cancelVoiceInput();
   const termMode = isTerminalSession();
   const leave = () => {
+    rememberSession(null);
     try { state.live && state.live.close(); } catch {}
     clearInterval(state.poll);
     cleanupTerminalSession(true);
@@ -709,46 +714,59 @@ function renderSession(wrap) {
   }
 
 
-  async function send() {
+  const failures = el('div', { style:'max-height:20vh;overflow:auto' });
+  function paintFailures() {
+    failures.replaceChildren();
+    for (const item of failedSends.values()) {
+      if (item.sid !== sid) continue;
+      const label = [item.text, ...item.atts.map(a => a.name || '附件')].join(' ');
+      failures.append(el('div', { style:'display:flex;align-items:center;gap:8px' },
+        el('span', { style:'flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis', text:'发送失败 · ' + label, title:label }),
+        el('button', { class:'btn', text:'重试', onclick: () => send(item) }),
+        el('button', { class:'ico', title:'移除失败消息', text:'×', onclick: () => finishSend(item, true) })));
+    }
+  }
+  function finishSend(item, ok) {
+    if (ok) {
+      failedSends.delete(item.clientMessageId);
+      for (const a of item.atts) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+    } else failedSends.set(item.clientMessageId, item);
+    if (state.sessionId === sid) ui.paintFailures?.();
+  }
+
+  async function send(retry) {
     if (!current()) return;
     const sendTitle = state.sessionTitle;
     if (!sid) return;
-    if (takeoverLocked) return;   // F6：未接管时输入框只读，发送入口也一起挡住
+    if (takeoverLocked || state.sending || (!retry && sendBtn.disabled)) return;
+    if (isTerminalSession() && state.busy) return;
     const sameSession = () => current() && ui.ta === ta;
-
-    // 终端会话：不走宿主 session/send，也没有附件上传；文本交给 /agents/*
-    if (isTerminalSession()) {
-      const plain = getText().trim();
-      if (!plain || sendBtn.disabled) return;
-      if (state.speaking) stopSpeak();
-      state.autoReadPending = false;
-      state.sending = true;
-      syncSendDisabled();
+    const item = retry || { sid, text: getText().trim(), atts: state.pending.slice(), clientMessageId: uuid() };
+    const { text, atts, clientMessageId } = item;
+    if (!text && !atts.length) return;
+    if (state.speaking) stopSpeak();
+    state.autoReadPending = false;
+    state.sending = true;
+    syncSendDisabled();
+    if (!retry) {
       clearText();
       saveDraft(sid, '');
-      const ok = await sendTerminalMessage(plain);
+    }
+    function detachUploads() {
+      if (retry || !atts.length || !current()) return;
+      state.pending = state.pending.filter(a => !atts.includes(a));
+      if (sameSession()) renderAttach();
+    }
+    if (isTerminalSession()) {
+      const ok = await sendTerminalMessage(text, clientMessageId);
+      finishSend(item, ok);
       if (state.sessionGen === gen) state.sending = false;
-      if (!ok && !sameSession()) {
-        if (!getDrafts()[sid]) saveDraft(sid, plain);
-      } else if (!ok && !getText()) {
-        ta.textContent = plain;
-        saveDraft(sid, plain);
+      if (sameSession()) {
         syncInputButtons();
-        try { caretToEnd(); ta.focus(); } catch {}
-      } else if (sameSession() && !getText()) {
-        try { ta.blur(); } catch {}
+        if (ok && !getText()) ta.blur();
       }
-      if (sameSession()) syncInputButtons();
       return;
     }
-
-    const text = getText().trim();
-    const atts = state.pending.slice();
-    if ((!text && !atts.length) || sendBtn.disabled) return;
-    if (state.speaking) stopSpeak();   // 发新消息时自动停朗读，不叠两路声音
-    state.autoReadPending = false;     // 用户又发了，上一轮回复不再自动读
-    state.sending = true;
-    sendBtn.disabled = true;
 
     // 先把还没上传的附件传掉（此时才产生 uploadId，不会过期）
     const acpAtts = [];
@@ -776,14 +794,17 @@ function renderSession(wrap) {
       } catch (e) {
         a.uploading = false;
         if (state.sessionGen === gen) state.sending = false;
-        if (sameSession()) { renderAttach(); syncInputButtons(); toast('附件上传失败：' + (e.message || e)); }
-        else { if (!getDrafts()[sid]) saveDraft(sid, text); toast('附件上传失败（原会话）：' + (e.message || e)); }
-        return;   // 中止发送，内容与附件都还留在原地
+        detachUploads();
+        finishSend(item, false);
+        if (sameSession()) syncInputButtons();
+        toast('附件上传失败：' + (e.message || e));
+        return;
       }
       a.uploading = false;
       if (sameSession()) renderAttach();
     }
 
+    detachUploads();
     const blocks = [];
     const notes = [];
     for (const a of atts) {
@@ -797,45 +818,31 @@ function renderSession(wrap) {
     if (sameSession()) {
       state.messages.push(tmp);
       paintSession({ scroll:'bottom' });
-      if (getText().trim() === text) clearText();
-      state.pending = [];
-      renderAttach();
     }
-    if (sameSession()) saveDraft(sid, getText());
-    else if (getDrafts()[sid]?.trim() === text) saveDraft(sid, '');
 
     try {
       if (isAcpSession(sid)) {
         await acpSend(sid, fullText, acpAtts);
       } else {
         await api('/api/mobile/v1/session/send', { method:'POST', body: {
-          sessionId: sid, content: blocks, clientMessageId: uuid(),
+          sessionId: sid, content: blocks, clientMessageId,
         }});
       }
+      finishSend(item, true);
       if (sameSession()) {
         markBusy(true);
         await loadMessages(false, sid);
-        // 发完就收键盘：多数人是发完去读回复，不是连发
-        try { ta.blur(); } catch {}
+        if (!getText()) ta.blur();
       } else {
         toast('已发送到「' + (sendTitle || '原会话') + '」');
       }
     } catch (e) {
-      // 失败时只恢复原会话的界面；用户已切走就不要污染当前会话
+      finishSend(item, false);
       if (sameSession()) {
         state.messages = state.messages.filter(m => m.id !== tmp.id);
-        // 发送失败要把内容和附件还回去：网络抖一下不该把用户打的东西吞掉
-        const hasNewInput = !!getText();
-        if (text && !hasNewInput) { ta.textContent = text; saveDraft(sid, text); try { caretToEnd(); } catch {}; syncInputButtons(); }
-        state.pending = atts;
-        renderAttach();
         paintSession();
-        toast('发送失败：' + String(e.message || e) + (hasNewInput ? '（已保留新输入）' : '（内容已保留）'));
-        try { ta.focus(); } catch {}
-      } else {
-        if (text && !getDrafts()[sid]) saveDraft(sid, text);
-        toast('发送失败（原会话）：' + String(e.message || e));
       }
+      toast('发送失败：' + String(e.message || e));
     } finally {
       if (state.sessionGen === gen) state.sending = false;
       if (sameSession()) syncInputButtons();
@@ -1120,6 +1127,7 @@ function renderSession(wrap) {
 
   const dock = el('div', { class:'dock' },
     slashBox,
+    failures,
     attach,
     qDock,
     editBar,
@@ -1166,7 +1174,8 @@ function renderSession(wrap) {
     try { new ResizeObserver(syncDockH).observe(dock); } catch {}
   }
 
-  resetUi({ flushDraft, sessionId: sid, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
+  paintFailures();
+  resetUi({ paintFailures, flushDraft, sessionId: sid, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
     qDock, editBar, takeoverBar, paintTakeover, takeoverLocked,

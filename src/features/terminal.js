@@ -209,9 +209,10 @@ async function resolvePaneCwd(paneId) {
 
 function loadTermAgents() {
   const tk = termToken();
-  if (!tk || termAgents.loading) return;
+  if (!tk) return;
+  if (termAgents.loading) return termAgents.request;
   termAgents.loading = true;
-  fetch('/agents/snapshot', { headers: { Authorization: 'Bearer ' + tk } })
+  return termAgents.request = fetch('/agents/snapshot', { headers: { Authorization: 'Bearer ' + tk } })
     .then((r) => {
       if (r.status === 401) { const e = new Error('HTTP 401'); e.status = 401; throw e; }
       return r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status));
@@ -226,6 +227,7 @@ function loadTermAgents() {
       if (state.view === 'list') render();
       // 概览异步补：不阻塞列表首屏，拿到一条就节流重绘一次
       void loadTermSummaries(items);
+      return items;
     })
     .catch((e) => {
       if (e && e.status === 401) { termAgents.authErr = true; termAgents.items = []; }

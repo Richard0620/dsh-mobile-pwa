@@ -1,5 +1,5 @@
 import { registerHooks } from './core/bus.js';
-import { CACHE_V2, LS } from './core/config.js';
+import { CACHE_V2, LS, readLastSession, rememberSession } from './core/config.js';
 import { isTermSession, state, ui } from './core/state.js';
 import { el, root, showFatal } from './core/dom.js';
 import { toast } from './core/toast.js';
@@ -13,7 +13,8 @@ import { openFileDrawer } from './components/file-drawer.js';
 import { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } from './features/push.js';
 import { downloadHostFile, openHostPath } from './features/media.js';
 import { loadTermAgents, newTerminal, openTerminal, termAgents, termToken } from './features/terminal.js';
-import { acpToken } from './features/acp.js';
+import { openTerminalSession } from './features/terminal-session.js';
+import { acpToken, loadAcpTasks } from './features/acp.js';
 import { cancelVoiceInput, primeSpeech, stopSpeak } from './features/voice.js';
 import { paintProg } from './features/steps.js';
 import { loadStopSummary } from './features/stop-summary.js';
@@ -213,10 +214,40 @@ if ('serviceWorker' in navigator) {
 }
 
 
+async function restoreLastSession(saved, hostList) {
+  if (!saved || state.view !== 'list' || state.sessionGen) return;
+  const { type, sessionId, paneId } = saved;
+  let target;
+  if (type === 'terminal') {
+    const panes = await loadTermAgents();
+    if (paneId && sessionId === 'term:' + paneId) target = panes?.find(p => p.paneId === paneId);
+  } else {
+    const sessions = type === 'acp' ? await loadAcpTasks() : await hostList;
+    if (type !== 'acp' || !state.acpError) target = sessions?.find(s => s.sessionId === sessionId);
+    if (type === 'acp' && target) {
+      const task = state.acpAllTasks?.find(t => t.id === target.acpTaskId);
+      if (task?.archived || task?.archived_at || task?.workflow_status === 'archived') target = null;
+    }
+  }
+  // 等列表时可能已收到通知，或用户已经自己选过会话。
+  if (state.view !== 'list' || state.sessionGen) return;
+  if (!target || target.archived || target.archivedAt || target.isArchived || target.deleted || target.accessible === false ||
+      ['archived', 'deleted', 'forbidden', 'invalid'].includes(target.status)) {
+    rememberSession(null);
+    return;
+  }
+  if (type === 'terminal') {
+    openTerminalSession(paneId, { ...target, title: saved.title || target.label, kind: target.kind || saved.kind, restoring: true });
+  } else openSession(target, true);
+}
+
 (async () => {
   // ?preview=<port> 是 F13 准备阶段「自动 reload 一次」带回来的恢复标记。
   // 先消费掉：读端口 + 清参数，之后由 openPortPreview 直接重进准备流程。
   const resumePreview = consumePreviewResume();
+  const wantSid = resumePreview ? '' : new URLSearchParams(location.search).get('session');
+  const saved = resumePreview || wantSid ? null : readLastSession();
+  let hostList;
   // 本地开发：只有在没有凭据、且确实在本机时才尝试 dev-token.json
   // （放线上会白等一个 404 往返，首屏被拖慢）
   const isLocalDev = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
@@ -261,7 +292,8 @@ if ('serviceWorker' in navigator) {
     state.booted = true;
     consumePendingOpenSoon();                      // 冷启动点通知：多次重试读便条
     consumePendingOpenWatch();                     // 前台点通知也兜住（2 秒轮询便条）
-    refreshAll().catch(() => {}).then(() => { consumePendingOpen(); });
+    hostList = refreshAll(saved?.type === 'host');
+    hostList.then(() => consumePendingOpen());
     subscribeDevice();
     if (state.mode === 'auto') applyNetMode({ silent: true }).catch(() => {});
     pushHeartbeat();
@@ -270,7 +302,6 @@ if ('serviceWorker' in navigator) {
     // preview 优先于 ?session=：reload 标记只带 preview，且下面 session 分支会跳过。
     if (resumePreview && !state.view.startsWith('preview')) openPortPreview(resumePreview);
     // 从通知点进来会带 ?session=<id>（浏览器场景），等列表加载完再跳
-    const wantSid = resumePreview ? '' : new URLSearchParams(location.search).get('session');
     if (wantSid) {
       setTimeout(() => {
         const s = state.sessions.find(x => x.sessionId === wantSid);
@@ -279,6 +310,7 @@ if ('serviceWorker' in navigator) {
       }, 900);
     }
   }
+  if (saved && !(state.token && await consumePendingOpen())) await restoreLastSession(saved, hostList);
 })();
 
 

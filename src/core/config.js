@@ -1,5 +1,5 @@
 
-const LS = { token:'dsh.token', inst:'dsh.inst', collapsed:'dsh.collapsed', draft:'dsh.draft', mode:'dsh.mode', lanBase:'dsh.lanBase', lanPort:'dsh.lanPort', lanName:'dsh.lanName' };
+const LS = { lastSession:'dsh.lastSession', token:'dsh.token', inst:'dsh.inst', collapsed:'dsh.collapsed', draft:'dsh.draft', mode:'dsh.mode', lanBase:'dsh.lanBase', lanPort:'dsh.lanPort', lanName:'dsh.lanName' };
 
 // 本地缓存：先出内容再拉新（弱网/离线时至少能看到上次的样子）
 
@@ -91,4 +91,21 @@ const SPEECH_HOLD_KEY = 'dsh.speech.hold';
 
 const SPEECH_AUTO_KEY = 'dsh.speech.auto';
 
-export { ALWAYS_DONE_KEY, CACHE_KEYS, CACHE_SCHEMA, CACHE_V2, CACHE_V2_MIGRATED_KEY, CACHE_V2_WIPE_KEY, FALLBACK_COMMANDS, IDB_LIMITS, IDB_NAME, IDB_STORE, IDB_VERSION, IMG_EXT, LS, MIME_BY_EXT, PDF_EXT, PUSH_DEVICE_KEY, READ_LS, SKIN_KEY, SPEECH_AUTO_KEY, SPEECH_HOLD_KEY, TEXTY_EXT, THEME_KEY, VIDEO_EXT, isIOS };
+function rememberSession(sessionId, type, meta = {}) {
+  try {
+    if (!sessionId) localStorage.removeItem(LS.lastSession);
+    else localStorage.setItem(LS.lastSession, JSON.stringify({ sessionId, type, ...meta, at: Date.now() }));
+  } catch {}
+}
+
+function readLastSession() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LS.lastSession));
+    if (typeof saved?.sessionId === 'string' && saved.sessionId && saved.at &&
+        ['host', 'acp', 'terminal'].includes(saved.type)) return saved;
+  } catch {}
+  rememberSession(null);
+  return null;
+}
+
+export { rememberSession, readLastSession, ALWAYS_DONE_KEY, CACHE_KEYS, CACHE_SCHEMA, CACHE_V2, CACHE_V2_MIGRATED_KEY, CACHE_V2_WIPE_KEY, FALLBACK_COMMANDS, IDB_LIMITS, IDB_NAME, IDB_STORE, IDB_VERSION, IMG_EXT, LS, MIME_BY_EXT, PDF_EXT, PUSH_DEVICE_KEY, READ_LS, SKIN_KEY, SPEECH_AUTO_KEY, SPEECH_HOLD_KEY, TEXTY_EXT, THEME_KEY, VIDEO_EXT, isIOS };

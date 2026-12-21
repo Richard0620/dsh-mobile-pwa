@@ -1,3 +1,4 @@
+import { rememberSession } from '../core/config.js';
 import { paint, paintSession, render } from '../core/bus.js';
 import { isTermSession, state, ui } from '../core/state.js';
 import { clearLocalCaches, readMsgCache, saveListCache, saveMsgCache } from '../core/cache.js';
@@ -50,6 +51,7 @@ async function refreshAll(force=false) {
     // 会话页正停在底部看最新回复：摘要刷新后立刻把这轮标已读
     if (state.view === 'session' && document.visibilityState === 'visible'
       && ui && ui.sessionId === state.sessionId && ui.atBottom) markSessionSeen(state.sessionId);
+    return state.sessions;
   } catch (e) {
     if (['device-revoked','device-expired','unauthorized'].includes(e.code)) {
       state.token = ''; clearLocalCaches(); render();
@@ -80,7 +82,7 @@ function currentSession(sid, gen) {
   return state.view === 'session' && state.sessionId === sid && state.sessionGen === gen;
 }
 
-function openSession(s) {
+function openSession(s, restoring = false) {
   const sid = s.sessionId, gen = ++state.sessionGen;
   state.live?.close();
   state.live = null;
@@ -94,6 +96,7 @@ function openSession(s) {
   state.view = 'session';
   state.sending = false;
   state.sessionId = s.sessionId;
+  rememberSession(sid, isAcpSession(sid) ? 'acp' : 'host', { title: s.title, cwd: s.cwd });
   state.sessionTitle = s.title || '(无标题)';
   state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0; state.stream = 'idle';
   resetSteps();   // 切会话必须清空过程进度，别把上一个会话的步骤串过来
@@ -123,8 +126,15 @@ function openSession(s) {
   }
   // 先取完消息拿到正确的 lastSeq，再订阅流：否则 lastSeq=0 会把历史帧（含旧审批）整体回放一遍
   // force=true：打开会话（包括从通知点进来）一律落到最新一条，别停在历史位置
-  loadMessages(true).then(() => {
+  loadMessages(true).then(error => {
     if (!currentSession(sid, gen)) return;
+    if (restoring && [401, 403, 404, 410].includes(error?.status)) {
+      rememberSession(null);
+      clearInterval(state.poll);
+      state.view = 'list';
+      render();
+      return;
+    }
     loadModel(); subscribeSession();
     // 图片/代码块加载后高度会变，再补两次贴底
     requestAnimationFrame(() => { if (currentSession(sid, gen) && ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; });
@@ -201,7 +211,7 @@ async function loadMessages(force=false, sidOverride=null) {
         }
       }
       if (state.view === 'session') paintSession(force ? { scroll:'bottom' } : {});
-    } catch (e) { console.warn('acp messages', e); }
+    } catch (e) { console.warn('acp messages', e); return e; }
     return;
   }
   const tok = state.token;
@@ -241,7 +251,7 @@ async function loadMessages(force=false, sidOverride=null) {
     }
     // 新回复已经渲染出来，且人就在底部：本地水位立即推进，回列表不再亮未读
     if (state.view === 'session' && state.sessionId === sid && ui && ui.atBottom) markSessionSeen(sid);
-  } catch (e) { console.warn('messages', e); }
+  } catch (e) { console.warn('messages', e); return e; }
 }
 
 

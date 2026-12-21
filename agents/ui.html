@@ -429,6 +429,7 @@
   let dshState = null;   // {exists, busy, messages, sessionId, ...} for the current pane
   let autoChatPane = '';
   let started = false;
+  let lastEventSeq = 0, dshRetry, dshWatchdog;
   let dshLive = null;
   let dshCtrl = null;
   let dshClock = null;
@@ -855,16 +856,28 @@
     dshClock = setInterval(() => { if (dshLive) renderDshLive(); }, 1000);
   }
   function stopDshStream(keep) {
+    clearTimeout(dshRetry);
+    clearTimeout(dshWatchdog);
+    if (!keep) lastEventSeq = 0;
     if (dshCtrl) { try { dshCtrl.abort(); } catch {} dshCtrl = null; }
     stopDshClock();
     if (!keep) dshLive = null;
   }
   function startDshStream() {
-    stopDshStream();
-    dshLive = { text: '', tools: [], status: '', startedAt: Date.now(), error: '' };
+    stopDshStream(true);
+    dshLive ||= { text: '', tools: [], status: '', startedAt: Date.now(), error: '' };
     dshCtrl = new AbortController();
     const ctrl = dshCtrl, samePane = paneGuard();
     const current = () => samePane() && ctrl === dshCtrl;
+    function resetWatchdog() {
+      clearTimeout(dshWatchdog);
+      dshWatchdog = setTimeout(() => {
+        if (!current()) return;
+        if (document.hidden) return resetWatchdog();
+        startDshStream();
+      }, 45000);
+    }
+    resetWatchdog();
     startDshClock();
     renderDshLive();
     fetch(BASE + '/dsh/stream?pane=' + encodeURIComponent(pane), { headers: { Authorization: 'Bearer ' + token }, signal: dshCtrl.signal })
@@ -878,6 +891,7 @@
           const { value, done } = await reader.read();
           if (!current()) return;
           if (done) break;
+          resetWatchdog();
           buf += dec.decode(value, { stream: true });
           let i;
           while ((i = buf.indexOf('\n')) >= 0) {
@@ -893,11 +907,19 @@
         if (!current() || /abort/i.test(String(e))) return;
         toast('流断开：' + e.message);
       })
-      .finally(() => { if (!current()) return; stopDshClock(); if (dshLive) { dshLive.status = ''; renderDshLive(); } });
+      .finally(() => {
+        if (!current()) return;
+        clearTimeout(dshWatchdog);
+        dshRetry = setTimeout(() => { if (current()) startDshStream(); }, 1500);
+      });
   }
   function onDshEvent(ev) {
     if (!dshLive) return;
     if (!ev || ev.type === 'ping') return;
+    if (Number.isSafeInteger(ev.seq)) {
+      if (ev.seq <= lastEventSeq) return;
+      lastEventSeq = ev.seq;
+    }
     if (ev.type === 'text') {
       dshLive.text = (dshLive.text ? dshLive.text + '\n\n' : '') + ev.text;
       dshLive.status = '';
@@ -1111,6 +1133,7 @@
         try {
           await api('/dsh/send', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane, text }) });
           if (!current()) return;
+          dshLive = null;
           startDshStream();
         } catch (e) { if (!current()) return; toast(e.message); if (!taText()) taSet(text); }
         return;
@@ -1220,6 +1243,7 @@
       try {
         await api('/dsh/close', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane }) });
         if (!current()) return;
+        stopDshStream();
         dshState = null;
         chatSig = '';
         startErr = null;
