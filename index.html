@@ -1371,7 +1371,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v281';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v283';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -2299,7 +2299,7 @@ function apiUrl(path) {
 // 探一发健康接口：能连通说明这条通道可用，顺便量延迟。
 // 跨域靠 lan-server 的 CORS；证书没被手机信任时这里会是 Failed to fetch，正好当作「不可用」。
 
-async function api(path, { method='GET', body, auth=true } = {}) {
+async function api(path, { method='GET', body, auth=true, logoutOn401=true } = {}) {
   const res = await fetch(apiUrl(path), {
     method,
     headers: {
@@ -2314,7 +2314,7 @@ async function api(path, { method='GET', body, auth=true } = {}) {
   try { data = text ? JSON.parse(text) : null; } catch {}
   if (!data || typeof data !== 'object') {
     const e = new Error(`不是 JSON 响应（HTTP ${res.status}）：${text.slice(0, 80)}`);
-    e.code = 'not-json'; throw e;
+    e.status = res.status; e.code = 'not-json'; throw e;
   }
   if (!res.ok || data.ok === false) {
     const errObj = (data && data.error) || null;
@@ -2327,7 +2327,7 @@ async function api(path, { method='GET', body, auth=true } = {}) {
     // 设备被吊销/凭据失效：清掉宿主 token。但终端 / 多模型有自己的凭据
     //（bridge_token / acp token），不跟着 DSH 桌面端一起失效——只提示断开，
     // 用户还停在终端页面就继续保持，别把人踢回配对页、也别打断正在跑的会话。
-    if (auth && state.token && (res.status === 401 || code === 'device-revoked')) {
+    if (auth && state.token && ((logoutOn401 && res.status === 401) || code === 'device-revoked')) {
       let bridgeTok = '';
       let acpTok = '';
       try {
@@ -10276,7 +10276,7 @@ async function loadPorts(force) {
   let data = null;
   let err = null;
   try {
-    data = await api('/api/mobile/v1/preview/ports' + (force ? '?refresh=1' : ''));
+    data = await api('/api/mobile/v1/preview/ports' + (force ? '?refresh=1' : ''), { logoutOn401:false });
   } catch (e) {
     err = e;
   }
@@ -10286,7 +10286,9 @@ async function loadPorts(force) {
   p.scanning = false;
   p.refreshing = false;
   if (err) {
-    p.enumError = (err && err.message) || '读取端口列表失败';
+    p.enumError = err.status === 401 || err.status === 404
+      ? `端口预览插件可能未生效（HTTP ${err.status}）。请确认插件已启用并重启桌面端。`
+      : err.message || '读取端口列表失败';
   } else if (data && data.enumError) {
     // enumError 有值 = 枚举失败，不是「电脑上没有服务」：保留已缓存的列表，绝不画空态
     p.enumError = String(data.enumError);
@@ -10375,8 +10377,7 @@ function portsPage(p) {
   if (p.enumError) {
     const reason = String(p.enumError).trim();
     const msg = el('span', {},
-      el('b', { text:'读取端口列表失败。' }),
-      ' 手动输入仍然可用，预览本身不受影响。');
+      el('b', { text:'读取端口列表失败。' }));
     if (reason) msg.append(el('div', { class:'pvwhy', text: reason.slice(0, 140) }));
     body.append(el('div', { class:'pvenum' },
       el('span', { class:'w', text:'!' }),

@@ -393,7 +393,7 @@ async function loadPorts(force) {
   let data = null;
   let err = null;
   try {
-    data = await api('/api/mobile/v1/preview/ports' + (force ? '?refresh=1' : ''));
+    data = await api('/api/mobile/v1/preview/ports' + (force ? '?refresh=1' : ''), { logoutOn401:false });
   } catch (e) {
     err = e;
   }
@@ -403,7 +403,9 @@ async function loadPorts(force) {
   p.scanning = false;
   p.refreshing = false;
   if (err) {
-    p.enumError = (err && err.message) || '读取端口列表失败';
+    p.enumError = err.status === 401 || err.status === 404
+      ? `端口预览插件可能未生效（HTTP ${err.status}）。请确认插件已启用并重启桌面端。`
+      : err.message || '读取端口列表失败';
   } else if (data && data.enumError) {
     // enumError 有值 = 枚举失败，不是「电脑上没有服务」：保留已缓存的列表，绝不画空态
     p.enumError = String(data.enumError);
@@ -492,8 +494,7 @@ function portsPage(p) {
   if (p.enumError) {
     const reason = String(p.enumError).trim();
     const msg = el('span', {},
-      el('b', { text:'读取端口列表失败。' }),
-      ' 手动输入仍然可用，预览本身不受影响。');
+      el('b', { text:'读取端口列表失败。' }));
     if (reason) msg.append(el('div', { class:'pvwhy', text: reason.slice(0, 140) }));
     body.append(el('div', { class:'pvenum' },
       el('span', { class:'w', text:'!' }),

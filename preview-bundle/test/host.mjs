@@ -891,6 +891,29 @@ check('?refresh=1 跳过缓存：重新枚举（netstat/tasklist 各多跑一次
   assert.equal(json(refreshRes).cached, false)
 })
 
+for (const [headStatus, type, body, title] of [
+  [501, 'text/html', '<title>本地预览</title>', '本地预览'],
+  [404, 'application/json', '{"ok":true}', undefined],
+  [405, 'text/html', 'x'.repeat(4096) + '<title>超出范围</title>', undefined],
+  [400, 'text/html', '<title>Dev</title>', 'Dev'],
+]) {
+  const methods = []
+  titledServer.removeAllListeners('request')
+  titledServer.on('request', (req, res) => {
+    methods.push(req.method)
+    if (req.method === 'HEAD') return res.writeHead(headStatus).end()
+    res.writeHead(200, { 'content-type': type }).end(body)
+  })
+  const refreshed = await getPorts(F.host, '?refresh=1')
+  check(`HEAD ${headStatus} → GET 200：只回退一次，标题限前 4KB`, () => {
+    const item = json(refreshed).ports.find((p) => p.port === titledPort)
+    assert.deepEqual(methods, ['HEAD', 'GET'])
+    assert.equal(item.ok, true)
+    assert.equal(item.status, 200)
+    assert.equal(item.title, title)
+  })
+}
+
 await F.host.close()
 await new Promise((resolve) => titledServer.close(resolve))
 hangServer.closeAllConnections?.()

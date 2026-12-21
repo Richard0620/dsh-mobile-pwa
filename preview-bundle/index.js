@@ -36,11 +36,11 @@
  *   `Get-Process` **同时跑**（0.6s / 剩余预算，谁先成功用谁）补进程名；netstat 一回来就
  *   开始 HTTP 探测，**进程名与探测重叠**，冷启动省 ~1s；
  *   darwin/linux 用 `lsof -nP -iTCP -sTCP:LISTEN`，失败退 `ss -ltnp`。所有命令共享
- *   `scanTimeoutMs`（默认 2s）总预算；枚举失败返回 `{ok:true, ports:[], enumError}`，
+ *   `scanTimeoutMs`（默认 3.5s）总预算；枚举失败返回 `{ok:true, ports:[], enumError}`，
  *   **不抛也不 5xx**——前端要能区分「没有服务」和「枚举失败」。
  * - 过滤（顺序）：只留 `127.0.0.1 / 0.0.0.0 / ::1 / ::` → 丢掉 `<1024` → 丢掉黑名单
  *   （与发券/反代共用 `blockedPorts()`，含 `ctx.webServer.port`）→ 同端口 v4/v6 去重。
- * - 探测：HEAD `/`（0.6s、不跟随重定向、非 2xx/3xx 视为不通），通了且是 HTML 再 GET
+ * - 探测：HEAD `/` 拨号失败换另一环回地址，400/404/405/501 或成功且可能是 HTML 时 GET，
  *   读前 4KB 抓 `<title>`（拿不到就空串）。默认只回 `ok:true`；`?all=1` 回全部候选并带
  *   `reason: 'blacklist' | 'probe-failed'`（调试用，**不探测**黑名单端口）。
  * - 排序：常见 dev 端口（3000/3001/4173/5000/5173/8000/8080/8888）按表内顺序优先，
@@ -162,10 +162,10 @@ const DEFAULTS = {
   platform: process.platform,
   /** 跑外部命令的函数；默认 node:child_process.execFile。测试可注入。 */
   execFile: nodeExecFile,
-  /** 一次枚举（netstat/lsof + tasklist 全部命令）的总超时。 */
-  scanTimeoutMs: 2_000,
+  /** 枚举与 HTTP 探测的总超时。 */
+  scanTimeoutMs: 3_500,
   /** 单个端口的 HEAD / GET 探测超时（本机端口要么秒连要么秒拒）。 */
-  probeTimeoutMs: 600,
+  probeTimeoutMs: 1_000,
   /** 端口列表缓存多久（?refresh=1 跳过）。 */
   portsCacheTtlMs: 3_000,
   /** 同时探测的端口数上限。 */
@@ -759,8 +759,7 @@ function createGateway(ctx, config = {}) {
    * netstat 一回来就把 rows 交出去，让调用方**先开始 HTTP 探测**，进程名在路上补——
    * 冷启动时探测和进程名查询重叠，省掉 ~1s。
    */
-  async function listListeningPorts() {
-    const deadline = Date.now() + options.scanTimeoutMs
+  async function listListeningPorts(deadline) {
     const run = (file, args, budgetMs) => {
       const left = Math.min(deadline - Date.now(), typeof budgetMs === 'number' ? budgetMs : Infinity)
       if (left <= 0) return Promise.resolve({ ok: false, code: null, stdout: '', error: '枚举总预算已用完' })
@@ -806,105 +805,69 @@ function createGateway(ctx, config = {}) {
     return { rows: [], error: `lsof 与 ss 都不可用（lsof: ${lsof.error || `exit ${lsof.code}`}；ss: ${ss.error}）`, enrich: null }
   }
 
-  /** GET / 读前 4KB 抓 <title>；失败/超时/没有 title 都回空串，不抛。 */
-  function readTitle(host, port) {
+  // HEAD、双栈重试和 GET 共用截止时间。拿到成功状态后，标题读取超时仍算可用。
+  function probeRequest(host, port, method, deadline) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return { ok: false }
     return new Promise((resolve) => {
-      let settled = false
-      let request = null
-      const chunks = []
-      let size = 0
-      const finish = (title) => {
-        if (settled) return
-        settled = true
-        resolve(title || '')
+      let request
+      let result = { ok: false }
+      const finish = () => {
+        clearTimeout(timer)
+        request?.destroy()
+        resolve(result)
       }
-      const stop = () => {
-        try { request?.destroy() } catch {}
-      }
+      const timer = setTimeout(finish, remaining)
       try {
         request = http.request({
-          host, port, method: 'GET', path: '/', headers: { accept: 'text/html,*/*' }, agent: false,
+          host, port, method, path: '/', headers: { accept: 'text/html,*/*' }, agent: false,
         }, (response) => {
-          if ((response.statusCode || 0) >= 400) {
-            response.resume()
-            finish('')
-            return
-          }
+          const status = response.statusCode || 0
+          const type = response.headers['content-type']
+          result = { ok: status >= 200 && status < 400, status, html: !type || isHtmlType(type) }
+          if (method === 'HEAD' || !result.ok || !result.html) return finish()
+
+          const chunks = []
+          let size = 0
           response.on('data', (chunk) => {
-            chunks.push(chunk)
-            size += chunk.length
-            const found = extractTitle(Buffer.concat(chunks).toString('utf8'))
-            if (found) {
-              finish(found)
-              stop()
-              return
-            }
-            if (size >= 4096) {
-              finish('')
-              stop()
-            }
+            const part = chunk.subarray(0, 4096 - size)
+            chunks.push(part)
+            size += part.length
+            result.title = extractTitle(Buffer.concat(chunks).toString('utf8'))
+            if (result.title || size >= 4096) finish()
           })
-          response.on('end', () => finish(extractTitle(Buffer.concat(chunks).toString('utf8'))))
-          response.on('error', () => finish(''))
+          response.once('end', finish)
+          response.once('error', finish)
         })
-        request.setTimeout(options.probeTimeoutMs, () => {
-          stop()
-          finish('')
+        request.once('error', (error) => {
+          if (!result.status) result.retry = isDialFailure(error)
+          finish()
         })
-        request.on('error', () => finish(''))
         request.end()
       } catch {
-        finish('')
+        finish()
       }
     })
   }
 
-  /** HEAD / 探活（不跟随重定向，非 2xx/3xx 视为不通）；通了再 GET 一次抓标题。 */
-  function probePort(entry) {
-    const host = probeHostFor(entry.host)
-    return new Promise((resolve) => {
-      let settled = false
-      let request = null
-      const finish = (value) => {
-        if (settled) return
-        settled = true
-        resolve(value)
-      }
-      try {
-        request = http.request({
-          host, port: entry.port, method: 'HEAD', path: '/', headers: { accept: 'text/html,*/*' }, agent: false,
-        }, (response) => {
-          const status = response.statusCode || 0
-          const contentType = String(response.headers['content-type'] || '')
-          response.resume()
-          if (status < 200 || status >= 400) {
-            finish({ ok: false, status })
-            return
-          }
-          // 明显不是 HTML（json / 图片 / 二进制）就不用再发一次 GET 找 title 了。
-          if (contentType !== '' && !isHtmlType(contentType)) {
-            finish({ ok: true, status, title: '' })
-            return
-          }
-          readTitle(host, entry.port).then(
-            (title) => finish({ ok: true, status, title }),
-            () => finish({ ok: true, status, title: '' }),
-          )
-        })
-        request.setTimeout(options.probeTimeoutMs, () => {
-          request.destroy(Object.assign(new Error('probe timeout'), { code: 'PROBE_TIMEOUT' }))
-        })
-        request.on('error', () => finish({ ok: false }))
-        request.end()
-      } catch {
-        finish({ ok: false })
-      }
-    })
+  async function probePort(entry, scanDeadline) {
+    const deadline = Math.min(scanDeadline, Date.now() + options.probeTimeoutMs)
+    let host = probeHostFor(entry.host)
+    let head = await probeRequest(host, entry.port, 'HEAD', deadline)
+    if (head.retry) {
+      host = host === '::1' ? '127.0.0.1' : '::1'
+      head = await probeRequest(host, entry.port, 'HEAD', deadline)
+    }
+    if (!head.ok && ![400, 404, 405, 501].includes(head.status)) return head
+    if (head.ok && !head.html) return head
+    const get = await probeRequest(host, entry.port, 'GET', deadline)
+    return head.ok ? { ...head, title: get.title } : get
   }
 
   /** 枚举 → 过滤 → 去重 → 探测 → 排序。返回全部候选（含黑名单/探测失败，带 reason）。 */
   async function collectPorts() {
-    const listed = await listListeningPorts()
+    const deadline = Date.now() + options.scanTimeoutMs
+    const listed = await listListeningPorts(deadline)
     const entries = []
     const byPort = new Map()
 
@@ -933,7 +896,7 @@ function createGateway(ctx, config = {}) {
       else probes.push(entry)
     }
     await mapLimit(probes, options.probeConcurrency, async (entry) => {
-      const result = await probePort(entry)
+      const result = await probePort(entry, deadline)
       if (result.ok) {
         entry.ok = true
         entry.status = result.status
