@@ -1371,7 +1371,7 @@
   </div>
 </div>
 <script type="module">
-const APP_VERSION = 'v283';   // 每次发版改 src/core/version.js，菜单底部会显示
+const APP_VERSION = 'v285';   // 每次发版改 src/core/version.js，菜单底部会显示
 
 // === src/core/bus.js ===
 const __m0 = (() => {
@@ -1408,9 +1408,10 @@ function reloadApp(...args) { return _hooks.reloadApp(...args); }
 function render(...args) { return _hooks.render(...args); }
 function renderList(...args) { return _hooks.renderList(...args); }
 function repaintSessionKeepingScroll(...args) { return _hooks.repaintSessionKeepingScroll(...args); }
+function subscribeSession(...args) { return _hooks.subscribeSession(...args); }
 function subscribeDevice(...args) { return _hooks.subscribeDevice(...args); }
 function toast(...args) { return _hooks.toast(...args); }
-return { registerHooks, createWorkspaceAt, downloadHostFile, loadFiles, loadMessages, loadRoots, loadStopSummary, onFrame, openDrawer, openFileDrawer, openGit, openHostPath, openNewSessionSheet, openSession, openStats, paint, paintConnPills, paintProg, paintSession, refreshAll, reloadApp, render, renderList, repaintSessionKeepingScroll, subscribeDevice, toast };
+return { registerHooks, createWorkspaceAt, downloadHostFile, loadFiles, loadMessages, loadRoots, loadStopSummary, onFrame, openDrawer, openFileDrawer, openGit, openHostPath, openNewSessionSheet, openSession, openStats, paint, paintConnPills, paintProg, paintSession, refreshAll, reloadApp, render, renderList, repaintSessionKeepingScroll, subscribeSession, subscribeDevice, toast };
 })();
 
 // === src/core/config.js ===
@@ -1541,6 +1542,7 @@ const state = {
   view: 'list',
   sessions: [],
   workspaces: [],
+  sessionGen: 0,
   sessionId: null,
   sessionTitle: '',
   // 终端会话：null = 普通宿主/ACP Chat；非空 = 当前 pane 的统一 Chat 视图
@@ -1680,7 +1682,9 @@ const ui = { sessionId:null, body:null, listWrap:null, cardsWrap:null, ta:null, 
 //   - 双击/拖动后的合成 click 不能顺手关掉浮层（用 moved / lastToggle 挡掉）
 //   - 平移边界按「图片显示尺寸 × (scale-1)/2」夹住，放大后不会把图拖出屏幕找不回来
 function resetUi(next) { for (const k of Object.keys(ui)) delete ui[k]; Object.assign(ui, next); }
-return { isDesktopRunning, resetUi, state, ui, uuid };
+
+function isTermSession(sid) { return String(sid).startsWith('term:'); }
+return { isTermSession, isDesktopRunning, resetUi, state, ui, uuid };
 })();
 
 // === src/core/dom.js ===
@@ -2407,9 +2411,9 @@ return { api, apiUrl, friendlyAuthError, rawText };
 
 // === src/core/net.js ===
 const __m7 = (() => {
-const { loadMessages, paintConnPills, refreshAll, subscribeDevice } = __m0;
+const { loadMessages, paintConnPills, refreshAll, subscribeDevice, subscribeSession } = __m0;
 const { LS } = __m1;
-const { state } = __m2;
+const { isTermSession, state } = __m2;
 const { toast } = __m4;
 const { api } = __m6;
 
@@ -2505,11 +2509,17 @@ async function ensureHostLan(timeout = 8000) {
 }
 
 async function probeCandidates(list) {
-  const probed = await Promise.all(list.map((b) =>
-    probeHealth(b, 1500).then((p) => ({ base: b, ...p }))));
-  const reachable = probed.filter((p) => p.ok).sort((a, b) => (a.ms || 0) - (b.ms || 0));
-  const firstError = (probed.find((p) => p && p.error && !/^HTTP /.test(p.error)) || probed.find((p) => p && p.error) || {}).error || '';
-  return { best: reachable[0] || null, firstError };
+  try {
+    const best = await Promise.any(list.map(async base => {
+      const result = await probeHealth(base, 1500);
+      if (!result.ok) throw result.error;
+      return { base, ...result };
+    }));
+    return { best, firstError: '' };
+  } catch ({ errors }) {
+    const firstError = errors.find(e => e && !/^HTTP /.test(e)) || errors.find(Boolean) || '';
+    return { best: null, firstError };
+  }
 }
 
 async function resolveNetMode() {
@@ -2570,11 +2580,14 @@ async function applyNetMode({ silent = false } = {}) {
   if (r.base === before) return r;
   if (!state.booted) return r;
   if (!silent) toast(r.base ? `已切到局域网直连${r.ms ? ' · ' + r.ms + 'ms' : ''}` : '已切回中转');
-  try { state.live?.close(); } catch {}
   try { state.device?.close(); } catch {}
   subscribeDevice();
   refreshAll(true);
-  if (state.view === 'session' && !state.termPane) loadMessages();
+  const sid = state.sessionId;
+  if (state.view === 'session' && sid && !isTermSession(sid) && !sid.startsWith('acp:')) {
+    subscribeSession();
+    loadMessages(true);
+  }
   return r;
 }
 
@@ -4851,9 +4864,21 @@ function headersFor(hasBody) {
   return h;
 }
 
-async function fetchJson(path, opts = {}) {
+// 同一代的手动刷新、轮询和发送前查询可以共用在途读取，写请求始终独立。
+const pendingReads = new Map();
+function fetchJson(path, opts = {}) {
+  if (opts.method && opts.method !== 'GET') return requestJson(path, opts);
+  const key = TERM.gen + ':' + path;
+  if (!pendingReads.has(key)) {
+    pendingReads.set(key, requestJson(path, opts).finally(() => pendingReads.delete(key)));
+  }
+  return pendingReads.get(key);
+}
+
+async function requestJson(path, opts) {
   const body = opts.body;
   const r = await fetch(path, {
+    signal: !opts.method || opts.method === 'GET' ? AbortSignal.timeout(8000) : undefined,
     method: opts.method || 'GET',
     headers: { ...headersFor(!!body), ...(opts.headers || {}) },
     body,
@@ -4869,6 +4894,7 @@ async function fetchJson(path, opts = {}) {
     e.status = r.status;
     throw e;
   }
+  if (!opts.method && !data) throw new Error('终端响应无效');
   return data;
 }
 
@@ -5096,13 +5122,16 @@ function revealTermApproval() {
 
 async function fetchBlockedTail(pane, gen) {
   if (!state.termPane || state.termPane.paneId !== pane || state.termPane.status !== 'blocked') return;
+  if (TERM.blockedFetchGen === gen) return;
   if (Date.now() - (TERM.blockedFetchAt || 0) < 3500) return;
+  TERM.blockedFetchGen = gen;
   TERM.blockedFetchAt = Date.now();
   try {
     // bridge 的读取接口按 id 取 pane（agents/ui.html:634）；pane 参数一并带上，兼容中转层
     const r = await fetch('/agents/pane?pane=' + encodeURIComponent(pane)
       + '&id=' + encodeURIComponent(pane) + '&lines=160', {
       headers: headersFor(false),
+      signal: AbortSignal.timeout(8000),
       cache: 'no-store',
     });
     if (!r.ok) return;
@@ -5113,7 +5142,9 @@ async function fetchBlockedTail(pane, gen) {
     if (!tail) return;
     state.termPane.blockedTail = tail;
     upsertTermApprovalCard(pane);
-  } catch {}
+  } catch {} finally {
+    if (TERM.blockedFetchGen === gen) TERM.blockedFetchGen = null;
+  }
 }
 
 async function showSystemNotification(title, body, tag) {
@@ -5226,9 +5257,10 @@ function refreshChrome() {
   if (!state.termPane) return;
   const same = ui && ui.sessionId === state.sessionId;
   if (same && ui.dot) {
-    const st = state.termPane.status;
+    const offline = state.stream === 'offline';
+    const st = offline ? 'offline' : state.termPane.status;
     ui.dot.className = st === 'working' ? 'dot run' : st === 'blocked' ? 'dot pending' : 'dot';
-    ui.dot.title = st === 'blocked' ? '等你确认' : st === 'working' ? '运行中' : '空闲';
+    ui.dot.title = offline ? '离线，重连中…' : st === 'blocked' ? '等你确认' : st === 'working' ? '运行中' : '空闲';
   }
   if (same && typeof ui.paintMeta === 'function') {
     try { ui.paintMeta(); } catch {}
@@ -5422,7 +5454,11 @@ function startDshStream(pane, gen) {
     .finally(() => {
       if (TERM.streamCtrl === ctrl) TERM.streamCtrl = null;
       if (gen === TERM.gen) loadDshState(pane, gen).catch(() => {});
-      if (!ctrl.signal.aborted) scheduleDshReconnect(pane, gen);
+      if (!ctrl.signal.aborted && dshPaneCurrent(pane, gen)) {
+        state.stream = 'offline';
+        refreshChrome();
+        scheduleDshReconnect(pane, gen);
+      }
     });
 }
 
@@ -5451,8 +5487,17 @@ function applySnapshot(j, pane) {
   return info;
 }
 
+function exclusivePoll(run) {
+  let running = false;
+  return async () => {
+    if (running) return;
+    running = true;
+    try { await run(); } finally { running = false; }
+  };
+}
+
 function startSnapshotPoll(pane, gen) {
-  const tick = async () => {
+  const tick = exclusivePoll(async () => {
     if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
     if (document.hidden) {
       if (Date.now() - (TERM.hiddenPollAt || 0) < HIDDEN_POLL_MS) return;
@@ -5464,7 +5509,7 @@ function startSnapshotPoll(pane, gen) {
       applySnapshot(j, pane);
       if (!document.hidden) paint();
     } catch {}
-  };
+  });
   tick();
   TERM.statusPoll = setInterval(tick, 2500);
 }
@@ -5519,10 +5564,11 @@ function applyChat(j, pane) {
   maybeAutoTitleFromMessages(state.messages);
 }
 
-async function resolveTarget(pane) {
+async function resolveTarget(pane, gen) {
   if (TERM.target) return TERM.target;
   try {
     const j = await fetchJson('/agents/snapshot');
+    if (gen !== TERM.gen) return '';
     const info = readSnapshot(j, pane);
     if (info && info.name) {
       TERM.target = info.name;
@@ -5542,6 +5588,7 @@ async function checkScreenApproval(pane, gen) {
     const r = await fetch('/agents/pane?pane=' + encodeURIComponent(pane)
       + '&id=' + encodeURIComponent(pane) + '&lines=40', {
       headers: headersFor(false),
+      signal: AbortSignal.timeout(8000),
       cache: 'no-store',
     });
     if (!r.ok) return;
@@ -5563,7 +5610,7 @@ async function checkScreenApproval(pane, gen) {
 }
 
 function startChatPoll(pane, gen) {
-  const tick = async () => {
+  const tick = exclusivePoll(async () => {
     if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
     const hidden = document.hidden;
     if (hidden) {
@@ -5576,19 +5623,25 @@ function startChatPoll(pane, gen) {
       fetchJson('/agents/snapshot'),
     ]);
     if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+    if (snapR.status === 'rejected' && (hidden || chatR.status === 'rejected')) {
+      state.stream = 'offline';
+      if (!hidden) { refreshChrome(); paint(); }
+      return;
+    }
     if (snapR.status === 'fulfilled') applySnapshot(snapR.value, pane);
     if (!hidden && chatR.status === 'fulfilled') applyChat(chatR.value, pane);
     // 屏幕审批检测：后台也做（否则锁屏时收不到「等你确认」通知）
     if (state.termPane.status !== 'working' && Date.now() - (TERM.screenAt || 0) >= 2500) {
       TERM.screenAt = Date.now();
       await checkScreenApproval(pane, gen);
+      if (gen !== TERM.gen) return;
     }
     if (!hidden) {
       state.stream = 'open';
       refreshChrome();
       paint();
     }
-  };
+  });
   TERM.refresh = tick;
   tick();
   TERM.poll = setInterval(tick, 2000);
@@ -5619,6 +5672,8 @@ function openTerminalSession(paneId, meta = {}) {
   const nativeTitle = String(meta.nativeTitle || meta.label || meta.agent || '').trim();
   const permissionMode = validTermPermission(meta.permissionMode) || 'workspace-write';
   state.view = 'session';
+  state.sending = false;
+  state.sessionGen++;
   state.sessionId = 'term:' + paneId;
   state.sessionTitle = meta.title || nativeTitle || kind || '终端';
   state.sessionCwd = meta.cwd || '';
@@ -5647,7 +5702,7 @@ function openTerminalSession(paneId, meta = {}) {
   state.queue = [];
   state.lastSeq = 0;
   state.lastMsgLoad = 0;
-  state.stream = 'open';
+  state.stream = 'connecting';
   state.turn = null;
   state.turnStartedAt = 0;
   state.stopSummary = null;
@@ -5764,7 +5819,7 @@ async function sendTerminalMessage(text) {
         }),
       });
     } else {
-      const target = await resolveTarget(pane);
+      const target = await resolveTarget(pane, gen);
       if (gen !== TERM.gen) return false;
       if (!target) throw new Error('这个终端还没有可对话的 Agent');
       await fetchJson('/agents/prompt', {
@@ -8242,11 +8297,13 @@ async function reloadApp() {
 // 下拉刷新：PWA 独立模式下浏览器不给，只能自己实现
 
 async function loadModel() {
+  const sid = state.sessionId, gen = state.sessionGen;
   try {
     if (isAcpSession(state.sessionId)) loadQuota().catch(() => {});
     const r = isAcpSession(state.sessionId)
       ? await acpTaskMeta(state.sessionId)
       : await api(`/api/mobile/v1/session/models?sessionId=${encodeURIComponent(state.sessionId)}`);
+    if (state.sessionId !== sid || state.sessionGen !== gen) return;
     state.modelGroups = r.groups || [];
     state.modelMeta = r.current || null;
     let label = null;
@@ -9253,7 +9310,7 @@ return { cancelQueueEdit, pruneCards, pushCard, queueOpen, queueState, renderCar
 // === src/features/sync.js ===
 const __m32 = (() => {
 const { paint, paintSession, render } = __m0;
-const { state, ui } = __m2;
+const { isTermSession, state, ui } = __m2;
 const { clearLocalCaches, readMsgCache, saveListCache, saveMsgCache } = __m5;
 const { api } = __m6;
 const { openStream } = __m29;
@@ -9314,9 +9371,11 @@ async function refreshAll(force=false) {
 // 运行态以服务端 sessions[].running 为准。列表有 30 秒缓存，所以必须 fresh=1 才拿得到实时值。
 
 async function syncRunning() {
+  const sid = state.sessionId, gen = state.sessionGen;
   try {
     const r = await api('/api/mobile/v1/sessions?fresh=1');
-    const s = (r.items || []).find(x => x.sessionId === state.sessionId);
+    if (!currentSession(sid, gen)) return;
+    const s = (r.items || []).find(x => x.sessionId === sid);
     if (!s) return;
     const running = !!s.running;
     if (running !== state.busy) {
@@ -9328,13 +9387,23 @@ async function syncRunning() {
 
 // 卡片去重 + 过期：重连/回放会把历史审批帧再推一遍，不去重就会叠出好几张一样的卡
 
+function currentSession(sid, gen) {
+  return state.view === 'session' && state.sessionId === sid && state.sessionGen === gen;
+}
+
 function openSession(s) {
+  const sid = s.sessionId, gen = ++state.sessionGen;
+  state.live?.close();
+  state.live = null;
+  clearInterval(state.poll);
+  clearTimeout(onFrame._t);
   closeDrawer();
   stopSpeak();
   cancelVoiceInput();
   cleanupTerminalSession(true);   // 从终端 Chat 切回宿主会话：停掉终端流/轮询，别串台
   state.autoReadPending = false;
   state.view = 'session';
+  state.sending = false;
   state.sessionId = s.sessionId;
   state.sessionTitle = s.title || '(无标题)';
   state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0; state.stream = 'idle';
@@ -9343,7 +9412,7 @@ function openSession(s) {
   state.sessionRestore = null;
   state.model = null; state.pending = []; state.unseen = 0; state.msgLimit = 120;
   state.queue = [];
-  state.permCurrent = '';
+  state.permCurrent = ''; state.ctxInfo = null; state.sessStats = null;
   state.modelGroups = []; state.modelMeta = null;
   state.sessionCwd = s.cwd || '';
   // F3：换会话时目录必须清空，别把上一条会话的子代理带过来
@@ -9354,6 +9423,7 @@ function openSession(s) {
   // 本地已读水位：进来的这一刻就消点，不等宿主 readAt 落盘
   markOpened(s.sessionId, s.lastTurn && s.lastTurn.endedAt);
   render();
+  if (isTermSession(sid)) return;
   // F3：目录元数据先拉一次，回来再补画入口条（不挡消息渲染）
   loadSubagents(s.sessionId, { force: true });
   // 先拿本地缓存把内容画出来（秒开 / 离线也能看），再用网络结果覆盖
@@ -9365,20 +9435,20 @@ function openSession(s) {
   // 先取完消息拿到正确的 lastSeq，再订阅流：否则 lastSeq=0 会把历史帧（含旧审批）整体回放一遍
   // force=true：打开会话（包括从通知点进来）一律落到最新一条，别停在历史位置
   loadMessages(true).then(() => {
+    if (!currentSession(sid, gen)) return;
     loadModel(); subscribeSession();
     // 图片/代码块加载后高度会变，再补两次贴底
-    requestAnimationFrame(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; });
-    setTimeout(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; }, 350);
+    requestAnimationFrame(() => { if (currentSession(sid, gen) && ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; });
+    setTimeout(() => { if (currentSession(sid, gen) && ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; }, 350);
     // 打开即视为已读（宿主侧有 readAt，图标角标也就跟着掉一个）
     if (!isAcpSession(s.sessionId)) {
-      markRead(state.sessionId).then(() => { refreshAll(true); syncBadge(); });
+      markRead(sid).then(() => { if (currentSession(sid, gen)) { refreshAll(true); syncBadge(); } });
     }
   });
   // 兜底轮询：SSE 走不通时这条就是主通道，1.5 秒一次，保证"发完马上能看到"。
   // SSE 通的时候它会先到，轮询只是补漏（1.5s 内没有新内容就不会重绘，开销很小）。
-  clearInterval(state.poll);
   state.poll = setInterval(() => {
-    if (state.view !== 'session') return;
+    if (!currentSession(sid, gen)) return;
     // 页面在后台就不轮询（省电）；空闲时 4 秒一次，运行中 1.5 秒
     if (document.hidden) return;
     const gap = state.busy ? 1500 : 4000;
@@ -9391,20 +9461,21 @@ function openSession(s) {
       try { ui.loadStats?.(); } catch {}
     }
   }, 1000);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state.view === 'session') loadMessages(true);
-  });
 }
 
 
+let messageRequest = 0, appliedRequest = 0;
 async function loadMessages(force=false, sidOverride=null) {
   const sid = sidOverride || state.sessionId;
-  if (!sid) return;
+  if (!sid || isTermSession(sid) || state.sessionId !== sid) return;
+  const gen = state.sessionGen, request = ++messageRequest;
+  const stale = () => state.sessionId !== sid || state.sessionGen !== gen || request < appliedRequest;
   if (isAcpSession(sid)) {
     state.lastMsgLoad = Date.now();
     try {
       const r = await loadAcpSessionData(sid);
-      if (state.sessionId !== sid) return;
+      if (stale()) return;
+      appliedRequest = request;
       const nextMsgs = r.messages || [];
       if (nextMsgs.length || !state.messages.some(m => m && m.pending)) {
         state.messages = nextMsgs;
@@ -9450,9 +9521,9 @@ async function loadMessages(force=false, sidOverride=null) {
     const r = await api(`/api/mobile/v1/session/messages?sessionId=${encodeURIComponent(sid)}`);
     if (state.token !== tok) return;   // 退登/换账号后回来的旧响应：连缓存都不能写
     const items = r.items || [], lastSeq = r.lastSeq || 0;
+    if (stale() || lastSeq < state.lastSeq) return;
+    appliedRequest = request;
     saveMsgCache(sid, items, lastSeq);
-    // 请求期间用户可能已切走：只写缓存，不能把 A 的消息灌进 B
-    if (state.sessionId !== sid) return;
     state.messages = items;
     state.lastSeq = lastSeq;
     // F1：历史 phase 只在「当前轮还没有实时 phase」时回填：
@@ -9474,7 +9545,7 @@ async function loadMessages(force=false, sidOverride=null) {
       state.autoReadPending = false;
       const readSid = sid;
       setTimeout(() => {
-        if (state.view !== 'session' || state.sessionId !== readSid) return;
+        if (!currentSession(readSid, gen)) return;
         if (state.speaking || state.rec) return;
         autoReadLatest(items);
       }, 3300);
@@ -9486,9 +9557,11 @@ async function loadMessages(force=false, sidOverride=null) {
 
 
 function subscribeSession() {
+  const sid = state.sessionId, gen = state.sessionGen;
+  if (!sid || isTermSession(sid)) return;
   state.live?.close();
-  const sid = state.sessionId;
   const onState = (st, err) => {
+    if (!currentSession(sid, gen)) return;
     state.stream = st;
     if (!ui.dot) return;
     ui.dot.className = st === 'open' ? 'dot run' : 'dot';
@@ -9501,16 +9574,16 @@ function subscribeSession() {
     state.live = acpOpenStream(sid, {
       onState,
       onEvent: () => {
-        if (state.sessionId !== sid) return;
+        if (!currentSession(sid, gen)) return;
         clearTimeout(t);
-        t = setTimeout(() => { if (state.sessionId === sid) loadMessages(false, sid); }, 250);
+        t = setTimeout(() => { if (currentSession(sid, gen)) loadMessages(false, sid); }, 250);
       },
     });
     return;
   }
   state.live = openStream(`/api/mobile/v1/session/stream?sessionId=${encodeURIComponent(sid)}&lastSeq=${state.lastSeq}`, {
     onState,
-    onFrame: f => { if (state.sessionId === sid) onFrame(f); },
+    onFrame: f => { if (currentSession(sid, gen)) onFrame(f); },
   });
 }
 
@@ -11098,7 +11171,13 @@ function readyPage(p) {
   frameUi = { stage, warn, frameWrap, diag, diagList: diag.querySelector('.dl'), veil, gest, ctl, backCtl };
 
   // 早期就把 listener 挂上：子资源 error 在 load 之前就发生，晚挂会漏
+  const probeDeadline = Date.now() + 15000;
   frameProbe = setInterval(() => {
+    if (Date.now() >= probeDeadline) {
+      clearInterval(frameProbe);
+      frameProbe = 0;
+      return;
+    }
     const doc = safeDoc(frame);
     if (doc && doc !== frameDoc) bindFrameDoc(doc);
   }, 50);
@@ -11715,6 +11794,7 @@ function renderList(wrap, opts = {}) {
     const disarm = () => { if (lp) { clearTimeout(lp); lp = null; } };
     row.addEventListener('touchstart', arm, { passive: true });
     row.addEventListener('touchend', disarm, { passive: true });
+    row.addEventListener('touchcancel', disarm, { passive: true });
     row.addEventListener('touchmove', disarm, { passive: true });
     row.addEventListener('contextmenu', (e) => { e.preventDefault(); openSessionMenu(s); });
     return row;
@@ -11804,8 +11884,8 @@ function renderList(wrap, opts = {}) {
     // 长按分组头 → 工作区菜单（重命名 / 删除 / 在此新建）
     let glp = null;
     head.addEventListener('touchstart', () => { glp = setTimeout(() => { glp = null; openWorkspaceMenu(g); }, 480); }, { passive: true });
-    head.addEventListener('touchend', () => { if (glp) { clearTimeout(glp); glp = null; } }, { passive: true });
-    head.addEventListener('touchmove', () => { if (glp) { clearTimeout(glp); glp = null; } }, { passive: true });
+    const cancelPress = () => { clearTimeout(glp); glp = null; };
+    for (const type of ['touchend', 'touchmove', 'touchcancel']) head.addEventListener(type, cancelPress, { passive: true });
     head.addEventListener('contextmenu', (e) => { e.preventDefault(); openWorkspaceMenu(g); });
     const box = el('div', { class:'group' }, head);
     if (!closed) {
@@ -11998,7 +12078,7 @@ return { renderNewSession };
 // === src/views/session.js ===
 const __m38 = (() => {
 const { render } = __m0;
-const { isDesktopRunning, resetUi, state, ui, uuid } = __m2;
+const { isTermSession, isDesktopRunning, resetUi, state, ui, uuid } = __m2;
 const { copyText, decorateCodeCopies, el } = __m3;
 const { toast } = __m4;
 const { dayKeyOf, fmtDayLabel, fmtExactTime, fmtMsgTime, fmtTok, getDrafts, isVideoFile, isVideoName, saveDraft } = __m10;
@@ -12256,8 +12336,8 @@ function renderSession(wrap) {
     if (!metabar) return;
     if (isTerminalSession()) {
       const t = state.termPane;
-      const st = t.status;
-      const label = st === 'working' ? '运行中' : st === 'blocked' ? '等你确认' : '空闲';
+      const st = state.stream === 'offline' ? 'offline' : t.status;
+      const label = st === 'offline' ? '离线，重连中…' : st === 'working' ? '运行中' : st === 'blocked' ? '等你确认' : '空闲';
       metabar.style.display = '';
       metabar.replaceChildren(
         el('span', { class: st === 'working' ? 'run' : '', text: label }),
@@ -12300,11 +12380,15 @@ function renderSession(wrap) {
     parts.push(el('span', { text: `${s.turns || 0} 轮 · ${s.steps || 0} 步` }));
     for (const p of parts) metabar.append(p);
   }
+  const sid = state.sessionId, gen = state.sessionGen;
+  const current = () => state.view === 'session' && state.sessionId === sid && state.sessionGen === gen;
   async function loadSessionStats() {
-    if (isTerminalSession()) return;   // 终端会话不请求宿主 /session/stats
+    if (!current()) return;
+    if (isTermSession(sid)) return;   // 终端会话不请求宿主 /session/stats
     if (isAcpSession(state.sessionId)) return;
     try {
-      const r = await api('/api/mobile/v1/session/stats?sessionId=' + encodeURIComponent(state.sessionId));
+      const r = await api('/api/mobile/v1/session/stats?sessionId=' + encodeURIComponent(sid));
+      if (!current()) return;
       const p = r.projections || {};
       state.sessStats = p.sessionStats || null;
       const cp = p.contextPressure || null;
@@ -12326,7 +12410,7 @@ function renderSession(wrap) {
         maxOutput: (ct && ct.maxOutputTokens) || null,
         breakdown: (ct && ct.current) || null,
       };
-    } catch { state.sessStats = null; state.ctxInfo = null; }
+    } catch { if (!current()) return; state.sessStats = null; state.ctxInfo = null; }
     paintMeta();
   }
   paintMeta();
@@ -12473,17 +12557,24 @@ function renderSession(wrap) {
 
     show([]);
   }
+  function flushDraft() {
+    clearTimeout(ta._ht);
+    if (!ta._dt) return;
+    clearTimeout(ta._dt);
+    ta._dt = null;
+    saveDraft(sid, getText());
+  }
   ta.addEventListener('input', () => {
     updateHints();
     syncInputButtons();
     clearTimeout(ta._ht);
     ta._ht = setTimeout(updateHints, 260);   // 兜底：等异步列表回来后再刷一次
     clearTimeout(ta._dt);
-    ta._dt = setTimeout(() => saveDraft(state.sessionId, getText()), 400);
+    ta._dt = setTimeout(flushDraft, 400);
   });
   ta.addEventListener('keyup', () => updateHints());
   // 恢复未发送的草稿
-  const draft = getDrafts()[state.sessionId];
+  const draft = getDrafts()[sid];
   if (draft) ta.textContent = draft;
   const sendBtn = el('button', { class:'send', text:'↑', onclick: () => send() });
 
@@ -12550,10 +12641,10 @@ function renderSession(wrap) {
     if (rec.cancelled || !String(rec.transcript || '').trim()) {
       // 取消 / 没识别出字：把输入框还给用户原来的内容
       ta.textContent = rec.base || '';
-      saveDraft(state.sessionId, getText());
+      saveDraft(sid, getText());
     } else {
       applyVoiceText(rec);
-      saveDraft(state.sessionId, getText());
+      saveDraft(sid, getText());
       // 2026-11-25 用户决策：松手**不自动发送**——识别结果只落进输入框，留给用户改完再按 ↑。
       try { ta.focus(); caretToEnd(); } catch {}
     }
@@ -12698,11 +12789,11 @@ function renderSession(wrap) {
 
 
   async function send() {
-    const sid = state.sessionId;
+    if (!current()) return;
     const sendTitle = state.sessionTitle;
     if (!sid) return;
     if (takeoverLocked) return;   // F6：未接管时输入框只读，发送入口也一起挡住
-    const sameSession = () => state.view === 'session' && state.sessionId === sid && ui.sessionId === sid;
+    const sameSession = () => current() && ui.ta === ta;
 
     // 终端会话：不走宿主 session/send，也没有附件上传；文本交给 /agents/*
     if (isTerminalSession()) {
@@ -12715,13 +12806,15 @@ function renderSession(wrap) {
       clearText();
       saveDraft(sid, '');
       const ok = await sendTerminalMessage(plain);
-      state.sending = false;
-      if (!ok && sameSession()) {
+      if (state.sessionGen === gen) state.sending = false;
+      if (!ok && !sameSession()) {
+        if (!getDrafts()[sid]) saveDraft(sid, plain);
+      } else if (!ok && !getText()) {
         ta.textContent = plain;
         saveDraft(sid, plain);
         syncInputButtons();
         try { caretToEnd(); ta.focus(); } catch {}
-      } else if (sameSession()) {
+      } else if (sameSession() && !getText()) {
         try { ta.blur(); } catch {}
       }
       if (sameSession()) syncInputButtons();
@@ -12760,9 +12853,10 @@ function renderSession(wrap) {
           a.file = null;
         }
       } catch (e) {
-        a.uploading = false; state.sending = false;
-        if (sameSession()) { renderAttach(); toast('附件上传失败：' + (e.message || e)); }
-        else { saveDraft(sid, text); toast('附件上传失败（原会话）：' + (e.message || e)); }
+        a.uploading = false;
+        if (state.sessionGen === gen) state.sending = false;
+        if (sameSession()) { renderAttach(); syncInputButtons(); toast('附件上传失败：' + (e.message || e)); }
+        else { if (!getDrafts()[sid]) saveDraft(sid, text); toast('附件上传失败（原会话）：' + (e.message || e)); }
         return;   // 中止发送，内容与附件都还留在原地
       }
       a.uploading = false;
@@ -12782,11 +12876,12 @@ function renderSession(wrap) {
     if (sameSession()) {
       state.messages.push(tmp);
       paintSession({ scroll:'bottom' });
-      clearText();
+      if (getText().trim() === text) clearText();
       state.pending = [];
       renderAttach();
     }
-    saveDraft(sid, '');
+    if (sameSession()) saveDraft(sid, getText());
+    else if (getDrafts()[sid]?.trim() === text) saveDraft(sid, '');
 
     try {
       if (isAcpSession(sid)) {
@@ -12809,18 +12904,19 @@ function renderSession(wrap) {
       if (sameSession()) {
         state.messages = state.messages.filter(m => m.id !== tmp.id);
         // 发送失败要把内容和附件还回去：网络抖一下不该把用户打的东西吞掉
-        if (text) { ta.textContent = text; saveDraft(sid, text); try { caretToEnd(); } catch {}; syncInputButtons(); }
+        const hasNewInput = !!getText();
+        if (text && !hasNewInput) { ta.textContent = text; saveDraft(sid, text); try { caretToEnd(); } catch {}; syncInputButtons(); }
         state.pending = atts;
         renderAttach();
         paintSession();
-        toast('发送失败：' + String(e.message || e) + '（内容已保留）');
+        toast('发送失败：' + String(e.message || e) + (hasNewInput ? '（已保留新输入）' : '（内容已保留）'));
         try { ta.focus(); } catch {}
       } else {
-        if (text) saveDraft(sid, text);
+        if (text && !getDrafts()[sid]) saveDraft(sid, text);
         toast('发送失败（原会话）：' + String(e.message || e));
       }
     } finally {
-      state.sending = false;
+      if (state.sessionGen === gen) state.sending = false;
       if (sameSession()) syncInputButtons();
     }
   }
@@ -13149,7 +13245,7 @@ function renderSession(wrap) {
     try { new ResizeObserver(syncDockH).observe(dock); } catch {}
   }
 
-  resetUi({ sessionId: state.sessionId, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
+  resetUi({ flushDraft, sessionId: sid, body, listWrap, cardsWrap, ta, sendBtn, stopBtn, strip, dot, modelEl: modelRow, effortEl: effortRow,
     send, // 新会话页要借它把第一条发出去（闭合在 renderSession 里，外面拿不到）
     voiceBar, micBtn, syncInputButtons, syncSendState: syncSendDisabled, hasText: composerHasText,
     qDock, editBar, takeoverBar, paintTakeover, takeoverLocked,
@@ -13275,6 +13371,7 @@ function attachMsgActions(node, text, ts) {
   const disarm = () => { if (lp) { clearTimeout(lp); lp = null; } };
   node.addEventListener('touchstart', arm, { passive: true });
   node.addEventListener('touchend', disarm, { passive: true });
+  node.addEventListener('touchcancel', disarm, { passive: true });
   node.addEventListener('touchmove', disarm, { passive: true });
   node.addEventListener('contextmenu', (e) => { e.preventDefault(); openMsgMenu(text, ts); });
   return node;
@@ -14976,7 +15073,7 @@ return { openGit, renderGit };
 (() => {
 const { registerHooks } = __m0;
 const { CACHE_V2, LS } = __m1;
-const { state, ui } = __m2;
+const { isTermSession, state, ui } = __m2;
 const { el, root, showFatal } = __m3;
 const { toast } = __m4;
 const { idbInit, readListCache } = __m5;
@@ -15015,6 +15112,7 @@ function render() {
   if (state.view !== 'session') { stopSpeak(); cancelVoiceInput(); }
   // 离开预览（切视图 / 被别处跳走）时把 iframe、监听器和 resume 标记一起拆掉
   if (state.view !== 'preview') disposePreview();
+  ui.flushDraft?.();
   root.replaceChildren();
   if (!hasAnyAuth() || state.view === 'pair') return renderPair();
   try {
@@ -15073,6 +15171,7 @@ registerHooks({
   renderList,
   repaintSessionKeepingScroll,
   subscribeDevice,
+  subscribeSession,
   toast,
 });
 
@@ -15256,19 +15355,20 @@ if ('serviceWorker' in navigator) {
 })();
 
 
-document.addEventListener('visibilitychange', () => {
-  // F2：切后台/锁屏时停朗读、收掉录音（iOS 也会自己中断，这里保证状态一致）
+document.addEventListener('visibilitychange', async () => {
   if (document.hidden) { stopSpeak(); cancelVoiceInput(); return; }
+  const live = state.live;
   if (state.token) {
-    (async () => {
-      // 回前台先确认通道：从公司网络回到家、或手机刚连上 Wi-Fi，都靠这一下切过去
-      try { await applyNetMode(); } catch {}
-      consumePendingOpenSoon();                      // 冷启动点通知：多次重试读便条
-      refreshAll().catch(() => {}).then(() => { consumePendingOpen(); });
-      syncBadge();
-      pushHeartbeat();
-      if (state.view === 'session' && !state.termPane) { loadMessages(); subscribeSession(); }
-    })();
+    try { await applyNetMode(); } catch {}
+    consumePendingOpenSoon();
+    refreshAll().catch(() => {}).then(() => { consumePendingOpen(); });
+    syncBadge();
+    pushHeartbeat();
+  }
+  // 换网时 applyNetMode 已重建宿主会话流并拉取消息。
+  if (state.live === live && state.view === 'session' && !isTermSession(state.sessionId)) {
+    loadMessages(true);
+    subscribeSession();
   }
 });
 

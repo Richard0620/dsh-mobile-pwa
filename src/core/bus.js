@@ -31,5 +31,6 @@ export function reloadApp(...args) { return _hooks.reloadApp(...args); }
 export function render(...args) { return _hooks.render(...args); }
 export function renderList(...args) { return _hooks.renderList(...args); }
 export function repaintSessionKeepingScroll(...args) { return _hooks.repaintSessionKeepingScroll(...args); }
+export function subscribeSession(...args) { return _hooks.subscribeSession(...args); }
 export function subscribeDevice(...args) { return _hooks.subscribeDevice(...args); }
 export function toast(...args) { return _hooks.toast(...args); }

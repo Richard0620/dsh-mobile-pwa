@@ -208,6 +208,7 @@ function renderList(wrap, opts = {}) {
     const disarm = () => { if (lp) { clearTimeout(lp); lp = null; } };
     row.addEventListener('touchstart', arm, { passive: true });
     row.addEventListener('touchend', disarm, { passive: true });
+    row.addEventListener('touchcancel', disarm, { passive: true });
     row.addEventListener('touchmove', disarm, { passive: true });
     row.addEventListener('contextmenu', (e) => { e.preventDefault(); openSessionMenu(s); });
     return row;
@@ -297,8 +298,8 @@ function renderList(wrap, opts = {}) {
     // 长按分组头 → 工作区菜单（重命名 / 删除 / 在此新建）
     let glp = null;
     head.addEventListener('touchstart', () => { glp = setTimeout(() => { glp = null; openWorkspaceMenu(g); }, 480); }, { passive: true });
-    head.addEventListener('touchend', () => { if (glp) { clearTimeout(glp); glp = null; } }, { passive: true });
-    head.addEventListener('touchmove', () => { if (glp) { clearTimeout(glp); glp = null; } }, { passive: true });
+    const cancelPress = () => { clearTimeout(glp); glp = null; };
+    for (const type of ['touchend', 'touchmove', 'touchcancel']) head.addEventListener(type, cancelPress, { passive: true });
     head.addEventListener('contextmenu', (e) => { e.preventDefault(); openWorkspaceMenu(g); });
     const box = el('div', { class:'group' }, head);
     if (!closed) {

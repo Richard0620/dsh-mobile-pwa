@@ -1,5 +1,5 @@
 import { paint, paintSession, render } from '../core/bus.js';
-import { state, ui } from '../core/state.js';
+import { isTermSession, state, ui } from '../core/state.js';
 import { clearLocalCaches, readMsgCache, saveListCache, saveMsgCache } from '../core/cache.js';
 import { api } from '../core/api.js';
 import { openStream } from '../core/sse.js';
@@ -60,9 +60,11 @@ async function refreshAll(force=false) {
 // 运行态以服务端 sessions[].running 为准。列表有 30 秒缓存，所以必须 fresh=1 才拿得到实时值。
 
 async function syncRunning() {
+  const sid = state.sessionId, gen = state.sessionGen;
   try {
     const r = await api('/api/mobile/v1/sessions?fresh=1');
-    const s = (r.items || []).find(x => x.sessionId === state.sessionId);
+    if (!currentSession(sid, gen)) return;
+    const s = (r.items || []).find(x => x.sessionId === sid);
     if (!s) return;
     const running = !!s.running;
     if (running !== state.busy) {
@@ -74,13 +76,23 @@ async function syncRunning() {
 
 // 卡片去重 + 过期：重连/回放会把历史审批帧再推一遍，不去重就会叠出好几张一样的卡
 
+function currentSession(sid, gen) {
+  return state.view === 'session' && state.sessionId === sid && state.sessionGen === gen;
+}
+
 function openSession(s) {
+  const sid = s.sessionId, gen = ++state.sessionGen;
+  state.live?.close();
+  state.live = null;
+  clearInterval(state.poll);
+  clearTimeout(onFrame._t);
   closeDrawer();
   stopSpeak();
   cancelVoiceInput();
   cleanupTerminalSession(true);   // 从终端 Chat 切回宿主会话：停掉终端流/轮询，别串台
   state.autoReadPending = false;
   state.view = 'session';
+  state.sending = false;
   state.sessionId = s.sessionId;
   state.sessionTitle = s.title || '(无标题)';
   state.messages = []; state.cards = []; state.lastSeq = 0; state.busy = !!s.running; state.busySince = 0; state.stream = 'idle';
@@ -89,7 +101,7 @@ function openSession(s) {
   state.sessionRestore = null;
   state.model = null; state.pending = []; state.unseen = 0; state.msgLimit = 120;
   state.queue = [];
-  state.permCurrent = '';
+  state.permCurrent = ''; state.ctxInfo = null; state.sessStats = null;
   state.modelGroups = []; state.modelMeta = null;
   state.sessionCwd = s.cwd || '';
   // F3：换会话时目录必须清空，别把上一条会话的子代理带过来
@@ -100,6 +112,7 @@ function openSession(s) {
   // 本地已读水位：进来的这一刻就消点，不等宿主 readAt 落盘
   markOpened(s.sessionId, s.lastTurn && s.lastTurn.endedAt);
   render();
+  if (isTermSession(sid)) return;
   // F3：目录元数据先拉一次，回来再补画入口条（不挡消息渲染）
   loadSubagents(s.sessionId, { force: true });
   // 先拿本地缓存把内容画出来（秒开 / 离线也能看），再用网络结果覆盖
@@ -111,20 +124,20 @@ function openSession(s) {
   // 先取完消息拿到正确的 lastSeq，再订阅流：否则 lastSeq=0 会把历史帧（含旧审批）整体回放一遍
   // force=true：打开会话（包括从通知点进来）一律落到最新一条，别停在历史位置
   loadMessages(true).then(() => {
+    if (!currentSession(sid, gen)) return;
     loadModel(); subscribeSession();
     // 图片/代码块加载后高度会变，再补两次贴底
-    requestAnimationFrame(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; });
-    setTimeout(() => { if (ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; }, 350);
+    requestAnimationFrame(() => { if (currentSession(sid, gen) && ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; });
+    setTimeout(() => { if (currentSession(sid, gen) && ui.body && ui.body.isConnected) ui.body.scrollTop = ui.body.scrollHeight; }, 350);
     // 打开即视为已读（宿主侧有 readAt，图标角标也就跟着掉一个）
     if (!isAcpSession(s.sessionId)) {
-      markRead(state.sessionId).then(() => { refreshAll(true); syncBadge(); });
+      markRead(sid).then(() => { if (currentSession(sid, gen)) { refreshAll(true); syncBadge(); } });
     }
   });
   // 兜底轮询：SSE 走不通时这条就是主通道，1.5 秒一次，保证"发完马上能看到"。
   // SSE 通的时候它会先到，轮询只是补漏（1.5s 内没有新内容就不会重绘，开销很小）。
-  clearInterval(state.poll);
   state.poll = setInterval(() => {
-    if (state.view !== 'session') return;
+    if (!currentSession(sid, gen)) return;
     // 页面在后台就不轮询（省电）；空闲时 4 秒一次，运行中 1.5 秒
     if (document.hidden) return;
     const gap = state.busy ? 1500 : 4000;
@@ -137,20 +150,21 @@ function openSession(s) {
       try { ui.loadStats?.(); } catch {}
     }
   }, 1000);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state.view === 'session') loadMessages(true);
-  });
 }
 
 
+let messageRequest = 0, appliedRequest = 0;
 async function loadMessages(force=false, sidOverride=null) {
   const sid = sidOverride || state.sessionId;
-  if (!sid) return;
+  if (!sid || isTermSession(sid) || state.sessionId !== sid) return;
+  const gen = state.sessionGen, request = ++messageRequest;
+  const stale = () => state.sessionId !== sid || state.sessionGen !== gen || request < appliedRequest;
   if (isAcpSession(sid)) {
     state.lastMsgLoad = Date.now();
     try {
       const r = await loadAcpSessionData(sid);
-      if (state.sessionId !== sid) return;
+      if (stale()) return;
+      appliedRequest = request;
       const nextMsgs = r.messages || [];
       if (nextMsgs.length || !state.messages.some(m => m && m.pending)) {
         state.messages = nextMsgs;
@@ -196,9 +210,9 @@ async function loadMessages(force=false, sidOverride=null) {
     const r = await api(`/api/mobile/v1/session/messages?sessionId=${encodeURIComponent(sid)}`);
     if (state.token !== tok) return;   // 退登/换账号后回来的旧响应：连缓存都不能写
     const items = r.items || [], lastSeq = r.lastSeq || 0;
+    if (stale() || lastSeq < state.lastSeq) return;
+    appliedRequest = request;
     saveMsgCache(sid, items, lastSeq);
-    // 请求期间用户可能已切走：只写缓存，不能把 A 的消息灌进 B
-    if (state.sessionId !== sid) return;
     state.messages = items;
     state.lastSeq = lastSeq;
     // F1：历史 phase 只在「当前轮还没有实时 phase」时回填：
@@ -220,7 +234,7 @@ async function loadMessages(force=false, sidOverride=null) {
       state.autoReadPending = false;
       const readSid = sid;
       setTimeout(() => {
-        if (state.view !== 'session' || state.sessionId !== readSid) return;
+        if (!currentSession(readSid, gen)) return;
         if (state.speaking || state.rec) return;
         autoReadLatest(items);
       }, 3300);
@@ -232,9 +246,11 @@ async function loadMessages(force=false, sidOverride=null) {
 
 
 function subscribeSession() {
+  const sid = state.sessionId, gen = state.sessionGen;
+  if (!sid || isTermSession(sid)) return;
   state.live?.close();
-  const sid = state.sessionId;
   const onState = (st, err) => {
+    if (!currentSession(sid, gen)) return;
     state.stream = st;
     if (!ui.dot) return;
     ui.dot.className = st === 'open' ? 'dot run' : 'dot';
@@ -247,16 +263,16 @@ function subscribeSession() {
     state.live = acpOpenStream(sid, {
       onState,
       onEvent: () => {
-        if (state.sessionId !== sid) return;
+        if (!currentSession(sid, gen)) return;
         clearTimeout(t);
-        t = setTimeout(() => { if (state.sessionId === sid) loadMessages(false, sid); }, 250);
+        t = setTimeout(() => { if (currentSession(sid, gen)) loadMessages(false, sid); }, 250);
       },
     });
     return;
   }
   state.live = openStream(`/api/mobile/v1/session/stream?sessionId=${encodeURIComponent(sid)}&lastSeq=${state.lastSeq}`, {
     onState,
-    onFrame: f => { if (state.sessionId === sid) onFrame(f); },
+    onFrame: f => { if (currentSession(sid, gen)) onFrame(f); },
   });
 }
 

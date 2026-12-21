@@ -27,6 +27,7 @@ const state = {
   view: 'list',
   sessions: [],
   workspaces: [],
+  sessionGen: 0,
   sessionId: null,
   sessionTitle: '',
   // 终端会话：null = 普通宿主/ACP Chat；非空 = 当前 pane 的统一 Chat 视图
@@ -167,4 +168,6 @@ const ui = { sessionId:null, body:null, listWrap:null, cardsWrap:null, ta:null, 
 //   - 平移边界按「图片显示尺寸 × (scale-1)/2」夹住，放大后不会把图拖出屏幕找不回来
 function resetUi(next) { for (const k of Object.keys(ui)) delete ui[k]; Object.assign(ui, next); }
 
-export { isDesktopRunning, resetUi, state, ui, uuid };
+function isTermSession(sid) { return String(sid).startsWith('term:'); }
+
+export { isTermSession, isDesktopRunning, resetUi, state, ui, uuid };

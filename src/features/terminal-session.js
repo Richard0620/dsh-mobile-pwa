@@ -45,9 +45,21 @@ function headersFor(hasBody) {
   return h;
 }
 
-async function fetchJson(path, opts = {}) {
+// 同一代的手动刷新、轮询和发送前查询可以共用在途读取，写请求始终独立。
+const pendingReads = new Map();
+function fetchJson(path, opts = {}) {
+  if (opts.method && opts.method !== 'GET') return requestJson(path, opts);
+  const key = TERM.gen + ':' + path;
+  if (!pendingReads.has(key)) {
+    pendingReads.set(key, requestJson(path, opts).finally(() => pendingReads.delete(key)));
+  }
+  return pendingReads.get(key);
+}
+
+async function requestJson(path, opts) {
   const body = opts.body;
   const r = await fetch(path, {
+    signal: !opts.method || opts.method === 'GET' ? AbortSignal.timeout(8000) : undefined,
     method: opts.method || 'GET',
     headers: { ...headersFor(!!body), ...(opts.headers || {}) },
     body,
@@ -63,6 +75,7 @@ async function fetchJson(path, opts = {}) {
     e.status = r.status;
     throw e;
   }
+  if (!opts.method && !data) throw new Error('终端响应无效');
   return data;
 }
 
@@ -290,13 +303,16 @@ function revealTermApproval() {
 
 async function fetchBlockedTail(pane, gen) {
   if (!state.termPane || state.termPane.paneId !== pane || state.termPane.status !== 'blocked') return;
+  if (TERM.blockedFetchGen === gen) return;
   if (Date.now() - (TERM.blockedFetchAt || 0) < 3500) return;
+  TERM.blockedFetchGen = gen;
   TERM.blockedFetchAt = Date.now();
   try {
     // bridge 的读取接口按 id 取 pane（agents/ui.html:634）；pane 参数一并带上，兼容中转层
     const r = await fetch('/agents/pane?pane=' + encodeURIComponent(pane)
       + '&id=' + encodeURIComponent(pane) + '&lines=160', {
       headers: headersFor(false),
+      signal: AbortSignal.timeout(8000),
       cache: 'no-store',
     });
     if (!r.ok) return;
@@ -307,7 +323,9 @@ async function fetchBlockedTail(pane, gen) {
     if (!tail) return;
     state.termPane.blockedTail = tail;
     upsertTermApprovalCard(pane);
-  } catch {}
+  } catch {} finally {
+    if (TERM.blockedFetchGen === gen) TERM.blockedFetchGen = null;
+  }
 }
 
 async function showSystemNotification(title, body, tag) {
@@ -420,9 +438,10 @@ function refreshChrome() {
   if (!state.termPane) return;
   const same = ui && ui.sessionId === state.sessionId;
   if (same && ui.dot) {
-    const st = state.termPane.status;
+    const offline = state.stream === 'offline';
+    const st = offline ? 'offline' : state.termPane.status;
     ui.dot.className = st === 'working' ? 'dot run' : st === 'blocked' ? 'dot pending' : 'dot';
-    ui.dot.title = st === 'blocked' ? '等你确认' : st === 'working' ? '运行中' : '空闲';
+    ui.dot.title = offline ? '离线，重连中…' : st === 'blocked' ? '等你确认' : st === 'working' ? '运行中' : '空闲';
   }
   if (same && typeof ui.paintMeta === 'function') {
     try { ui.paintMeta(); } catch {}
@@ -616,7 +635,11 @@ function startDshStream(pane, gen) {
     .finally(() => {
       if (TERM.streamCtrl === ctrl) TERM.streamCtrl = null;
       if (gen === TERM.gen) loadDshState(pane, gen).catch(() => {});
-      if (!ctrl.signal.aborted) scheduleDshReconnect(pane, gen);
+      if (!ctrl.signal.aborted && dshPaneCurrent(pane, gen)) {
+        state.stream = 'offline';
+        refreshChrome();
+        scheduleDshReconnect(pane, gen);
+      }
     });
 }
 
@@ -645,8 +668,17 @@ function applySnapshot(j, pane) {
   return info;
 }
 
+function exclusivePoll(run) {
+  let running = false;
+  return async () => {
+    if (running) return;
+    running = true;
+    try { await run(); } finally { running = false; }
+  };
+}
+
 function startSnapshotPoll(pane, gen) {
-  const tick = async () => {
+  const tick = exclusivePoll(async () => {
     if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
     if (document.hidden) {
       if (Date.now() - (TERM.hiddenPollAt || 0) < HIDDEN_POLL_MS) return;
@@ -658,7 +690,7 @@ function startSnapshotPoll(pane, gen) {
       applySnapshot(j, pane);
       if (!document.hidden) paint();
     } catch {}
-  };
+  });
   tick();
   TERM.statusPoll = setInterval(tick, 2500);
 }
@@ -713,10 +745,11 @@ function applyChat(j, pane) {
   maybeAutoTitleFromMessages(state.messages);
 }
 
-async function resolveTarget(pane) {
+async function resolveTarget(pane, gen) {
   if (TERM.target) return TERM.target;
   try {
     const j = await fetchJson('/agents/snapshot');
+    if (gen !== TERM.gen) return '';
     const info = readSnapshot(j, pane);
     if (info && info.name) {
       TERM.target = info.name;
@@ -736,6 +769,7 @@ async function checkScreenApproval(pane, gen) {
     const r = await fetch('/agents/pane?pane=' + encodeURIComponent(pane)
       + '&id=' + encodeURIComponent(pane) + '&lines=40', {
       headers: headersFor(false),
+      signal: AbortSignal.timeout(8000),
       cache: 'no-store',
     });
     if (!r.ok) return;
@@ -757,7 +791,7 @@ async function checkScreenApproval(pane, gen) {
 }
 
 function startChatPoll(pane, gen) {
-  const tick = async () => {
+  const tick = exclusivePoll(async () => {
     if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
     const hidden = document.hidden;
     if (hidden) {
@@ -770,19 +804,25 @@ function startChatPoll(pane, gen) {
       fetchJson('/agents/snapshot'),
     ]);
     if (gen !== TERM.gen || !state.termPane || state.termPane.paneId !== pane) return;
+    if (snapR.status === 'rejected' && (hidden || chatR.status === 'rejected')) {
+      state.stream = 'offline';
+      if (!hidden) { refreshChrome(); paint(); }
+      return;
+    }
     if (snapR.status === 'fulfilled') applySnapshot(snapR.value, pane);
     if (!hidden && chatR.status === 'fulfilled') applyChat(chatR.value, pane);
     // 屏幕审批检测：后台也做（否则锁屏时收不到「等你确认」通知）
     if (state.termPane.status !== 'working' && Date.now() - (TERM.screenAt || 0) >= 2500) {
       TERM.screenAt = Date.now();
       await checkScreenApproval(pane, gen);
+      if (gen !== TERM.gen) return;
     }
     if (!hidden) {
       state.stream = 'open';
       refreshChrome();
       paint();
     }
-  };
+  });
   TERM.refresh = tick;
   tick();
   TERM.poll = setInterval(tick, 2000);
@@ -813,6 +853,8 @@ function openTerminalSession(paneId, meta = {}) {
   const nativeTitle = String(meta.nativeTitle || meta.label || meta.agent || '').trim();
   const permissionMode = validTermPermission(meta.permissionMode) || 'workspace-write';
   state.view = 'session';
+  state.sending = false;
+  state.sessionGen++;
   state.sessionId = 'term:' + paneId;
   state.sessionTitle = meta.title || nativeTitle || kind || '终端';
   state.sessionCwd = meta.cwd || '';
@@ -841,7 +883,7 @@ function openTerminalSession(paneId, meta = {}) {
   state.queue = [];
   state.lastSeq = 0;
   state.lastMsgLoad = 0;
-  state.stream = 'open';
+  state.stream = 'connecting';
   state.turn = null;
   state.turnStartedAt = 0;
   state.stopSummary = null;
@@ -958,7 +1000,7 @@ async function sendTerminalMessage(text) {
         }),
       });
     } else {
-      const target = await resolveTarget(pane);
+      const target = await resolveTarget(pane, gen);
       if (gen !== TERM.gen) return false;
       if (!target) throw new Error('这个终端还没有可对话的 Agent');
       await fetchJson('/agents/prompt', {
