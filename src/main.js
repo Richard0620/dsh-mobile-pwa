@@ -10,7 +10,7 @@ import { installOfflineBar, installSwipeBack, installViewportSync } from './core
 import { paintConnPills, tabBar } from './components/chrome.js';
 import { openDrawer, paintOpenDrawer } from './components/drawer.js';
 import { openFileDrawer } from './components/file-drawer.js';
-import { consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } from './features/push.js';
+import { openPushSession, consumePendingOpen, consumePendingOpenSoon, consumePendingOpenWatch, pushHeartbeat, pushHeartbeatLoop } from './features/push.js';
 import { downloadHostFile, openHostPath } from './features/media.js';
 import { loadTermAgents, newTerminal, openTerminal, termAgents, termToken } from './features/terminal.js';
 import { openTerminalSession } from './features/terminal-session.js';
@@ -88,6 +88,7 @@ registerHooks({
   openHostPath,
   openNewSessionSheet,
   openSession,
+  openTerminalSession,
   openStats,
   paint,
   paintConnPills,
@@ -206,8 +207,7 @@ if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', (e) => {
       const d = e.data || {};
       if (d.type === 'open-session' && d.sessionId) {
-        const s = state.sessions.find(x => x.sessionId === d.sessionId);
-        openSession(s || { sessionId: d.sessionId, title: '(来自通知)' });
+        openPushSession(d.sessionId);
       }
     });
   } catch {}
@@ -304,8 +304,7 @@ async function restoreLastSession(saved, hostList) {
     // 从通知点进来会带 ?session=<id>（浏览器场景），等列表加载完再跳
     if (wantSid) {
       setTimeout(() => {
-        const s = state.sessions.find(x => x.sessionId === wantSid);
-        openSession(s || { sessionId: wantSid, title: '(来自通知)' });
+        openPushSession(wantSid);
         try { history.replaceState(null, '', location.pathname); } catch {}
       }, 900);
     }

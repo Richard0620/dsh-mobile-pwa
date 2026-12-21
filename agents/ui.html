@@ -177,6 +177,10 @@
   .agp .tools{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-self:flex-start;max-width:88%}
   .agp .tool{font-size:11.5px;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:2px 8px;
     max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .agp .displayTools{display:flex;justify-content:center;gap:6px;padding:5px 4px;border-bottom:1px solid var(--line)}
+  .agp .displayTools>*{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;font-size:13px;padding:6px}
+  .agp #out,.agp #chat pre{font-size:calc(13px + var(--font-step,0px))}
+  .agp #chat .bubble,.agp #chat .md{font-size:calc(15px + var(--font-step,0px))}
 </style>
 <style>
   /* v19: Instrument Paper chat styling, aligned with design/ui-v1. */
@@ -359,6 +363,11 @@
       <div class="mobar">
         <select id="sel" aria-label="选择 pane 或 agent"></select>
       </div>
+      <div class="displayTools">
+        <button id="copyAll">复制全部</button><button id="clearScreen">清屏</button>
+        <select id="fontSize" aria-label="字号"><option value="-2">字号小</option><option value="0">字号中</option><option value="3">字号大</option></select>
+        <select id="theme" aria-label="主题"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
+      </div>
       <div class="termwrap" id="termwrap"><pre class="term" id="out">…</pre></div>
       <div class="chat" id="chat" hidden></div>
       <div class="blockedbar" id="blockedBar">
@@ -423,6 +432,33 @@
   }
   let snap = null;
   let lastText = '';
+  let clearedText = null, lastMessage = null, clearedMessage = null;
+  function applyDisplay() {
+    const theme = localStorage.getItem('dsh.theme');
+    const skin = localStorage.getItem('dsh.skin');
+    document.documentElement.dataset.skin = skin || 'paper';
+    $('#theme').value = ['dark', 'light'].includes(theme) ? theme : 'system';
+    document.documentElement.dataset.theme = $('#theme').value;
+    const size = localStorage.getItem('agents.fontSize');
+    $('#fontSize').value = ['-2', '3'].includes(size) ? size : '0';
+    $('#agp').style.setProperty('--font-step', $('#fontSize').value + 'px');
+  }
+  applyDisplay();
+  for (const [id, key] of [['#theme', 'dsh.theme'], ['#fontSize', 'agents.fontSize']]) {
+    $(id).onchange = () => { localStorage.setItem(key, $(id).value); applyDisplay(); };
+  }
+  window.addEventListener('storage', applyDisplay);
+  $('#copyAll').onclick = () => copyText($(viewMode === 'chat' ? '#chat' : '#out').innerText);
+  $('#clearScreen').onclick = () => {
+    if (viewMode === 'chat') {
+      if (!chatAgent() && !dshActive()) return;
+      clearedMessage = lastMessage;
+      $('#chat').replaceChildren();
+    } else {
+      clearedText = lastText.trimEnd();
+      $('#out').replaceChildren();
+    }
+  };
   let busy = false;
   let viewMode = forceTerm ? 'term' : (localStorage.getItem('agents.view') || 'chat');
   let chatSig = '';
@@ -558,7 +594,7 @@
       autoChatPane = pane;
       viewMode = 'chat';
       localStorage.setItem('agents.view', 'chat');
-      renderView();
+      renderView(false);
     }
     $('#startBtn').style.display = 'none';
     $('#resetBtn').style.display = pane ? '' : 'none';
@@ -568,7 +604,17 @@
     renderBlocked(me);
   }
 
-  async function loadDsh() {
+  let pendingState;
+  function loadDsh() {
+    const gen = paneGen;
+    if (pendingState?.gen === gen) return pendingState.promise;
+    const promise = readDshState().finally(() => {
+      if (pendingState?.promise === promise) pendingState = null;
+    });
+    pendingState = { gen, promise };
+    return promise;
+  }
+  async function readDshState() {
     const current = paneGuard();
     if (!pane) { dshState = null; return; }
     try {
@@ -627,12 +673,11 @@
     stopStartClock();
     pane = id;
     dshState = startErr = null;
+    clearedText = clearedMessage = lastMessage = null;
     startingKind = lastText = chatSig = '';
     startingAt = 0;
     $('#out').textContent = $('#chat').textContent = '';
-    load().catch(() => {});
-    tick();
-    if (viewMode === 'chat') chatTick();
+    poll();
   }
 
   function renderBlocked(me) {
@@ -665,7 +710,8 @@
       if (!current()) return;
       const out = $('#out');
       const near = out.scrollHeight - out.scrollTop - out.clientHeight < 48;
-      out.textContent = t || '（无输出）';
+      if (clearedText !== null && !t.startsWith(clearedText)) clearedText = null;
+      out.textContent = clearedText === null ? (t || '（无输出）') : t.slice(clearedText.length).trimStart();
       if (near || t !== lastText) out.scrollTop = out.scrollHeight;
       lastText = t;
       conn(true, '已连接 · ' + pane);
@@ -681,11 +727,17 @@
     return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
   }
   function renderChat(msgs, whoLabel) {
+    lastMessage = msgs.at(-1);
+    if (clearedMessage) {
+      const i = msgs.findLastIndex(m => m.time === clearedMessage.time && m.role === clearedMessage.role && m.text === clearedMessage.text);
+      if (i < 0) clearedMessage = null;
+      else msgs = msgs.slice(i + 1);
+    }
     const who = whoLabel || agentMeta().who || 'DSH';
     const box = $('#chat');
     const near = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     box.replaceChildren();
-    if (!msgs.length) {
+    if (!msgs.length && !clearedMessage) {
       box.appendChild(E('div', { class: 'who', style: 'margin:6px 2px 0' }, who));
       box.appendChild(E('div', { class: 'chatempty', style: 'padding-top:0' }, '在下面发一条消息开始'));
     }
@@ -783,10 +835,10 @@
     if (near) box.scrollTop = box.scrollHeight;
   }
 
-  async function chatTick() {
+  async function chatTick(refresh = true) {
     const current = paneGuard();
     if (!pane || viewMode !== 'chat') return;
-    await loadDsh();
+    if (refresh) await loadDsh();
     if (!current()) return;
     const a = chatAgent();
     const box = $('#chat');
@@ -1095,7 +1147,8 @@
       localStorage.setItem('agents.view', 'chat');
       await load();
       if (!current()) return;
-      renderView();
+      renderView(false);
+      await chatTick(false);
     } catch (e) {
       if (!current()) return;
       startingKind = '';
@@ -1110,7 +1163,7 @@
     const el = document.querySelector('.hdr .title');
     if (el) el.textContent = agentMeta().title;
   }
-  function renderView() {
+  function renderView(refresh = true) {
     updateHead();
     const isChat = viewMode === 'chat';
     $('#termwrap').style.display = isChat ? 'none' : 'flex';
@@ -1120,7 +1173,7 @@
     $('#vTerm').classList.toggle('on', !isChat);
     syncComposerState();
     renderBlocked();
-    if (isChat) chatTick(); else tick();
+    if (refresh) { if (isChat) chatTick(); else tick(); }
   }
 
   async function send(override) {
@@ -1198,7 +1251,7 @@
     await tick();
     if (!current()) return;
     chatSig = '';
-    if (viewMode === 'chat') chatTick();
+    if (viewMode === 'chat') chatTick(false);
   }
   function startClaude() { return startAgent('claude'); }
 
@@ -1249,7 +1302,8 @@
         startErr = null;
         await load();
         if (!current()) return;
-        renderView();
+        renderView(false);
+        await chatTick(false);
         toast('已结束，请选择启动方式');
       } catch (e) { if (!current()) return; toast(e.message); }
       return;
@@ -1260,7 +1314,7 @@
         await api('/send', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pane, text: '/exit', enter: true }) });
         if (!current()) return;
         toast('已发送 /exit，退出后回到启动页');
-        setTimeout(() => { if (!current()) return; load().catch(() => {}); chatTick(); }, 1200);
+        setTimeout(() => { if (!current()) return; poll(); }, 1200);
       } catch (e) { if (!current()) return; toast(e.message); }
     }
   }
@@ -1349,22 +1403,35 @@
   };
   $('#sel').onchange = (e) => select(e.target.value);
 
+  let pollTimer, polling = false;
+  async function poll() {
+    clearTimeout(pollTimer);
+    if (document.hidden || polling) return;
+    polling = true;
+    const gen = paneGen;
+    try {
+      await load(); // includes one /dsh/state read
+      if (gen !== paneGen || document.hidden) return;
+      const agent = currentAgent();
+      if (viewMode === 'term' || agent?.agent_status === 'blocked') await tick();
+      if (gen === paneGen && !document.hidden && viewMode === 'chat') await chatTick(false);
+    } catch (e) {
+      if (gen === paneGen) conn(false, e.message);
+    } finally {
+      polling = false;
+      const running = busy || startingKind || dshState?.busy || currentAgent()?.agent_status === 'working';
+      if (!document.hidden) pollTimer = setTimeout(poll, gen !== paneGen ? 0 : running ? 1500 : 4000);
+    }
+  }
+
   function boot() {
     if (started) return;
     if (!token) { gate(true); requestToken(); return; }
     started = true;
     gate(false);
-    renderView();
-    const gen = paneGen;
-    load().then(() => {
-      if (gen !== paneGen) return;
-      tick();
-      if (viewMode === 'chat') chatTick();
-    }).catch((e) => { if (gen === paneGen) conn(false, e.message); });
-    setInterval(tick, 1500);
-    setInterval(() => { if (viewMode === 'chat') chatTick(); }, 2000);
-    setInterval(() => { if (viewMode === 'chat' && dshActive()) chatTick(); }, 1500);
-    setInterval(() => load().catch(() => {}), 4000);
+    renderView(false);
+    document.addEventListener('visibilitychange', poll);
+    poll();
     fitViewport();
   }
 

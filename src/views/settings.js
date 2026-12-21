@@ -125,6 +125,7 @@ async function renderSubPage(wrap) {
       installing:'SW 正在激活，稍后再看' }[st] || st;
     main.append(el('div', { class:'slabel', text:'推送' }), group(
       sw('通知提醒', label, st === 'on', async () => { if (st === 'on') await disablePush(); else await enablePush(); render(); }),
+      terminalNotifySwitch(sw),
       sw('完成时总是推送', '后台跑完也推一条，不只审批', alwaysDone(), () => { setAlwaysDone(!alwaysDone()); pushHeartbeat(); render(); }),
     ));
     main.append(el('div', { class:'slabel', text:'排查' }), group(
@@ -338,6 +339,7 @@ function renderSettings(wrap) {
       if (facts.push === 'on') await disablePush(); else await enablePush();
       settingsFacts = null; render();
     }),
+    terminalNotifySwitch(sw),
     sw('完成时总是推送', '后台跑完也推一条，不只在等你审批时', alwaysDone(), () => {
       setAlwaysDone(!alwaysDone()); pushHeartbeat(); render();
     }),
@@ -370,3 +372,17 @@ function renderSettings(wrap) {
 }
 
 export { renderSettings, renderSubPage };
+
+function terminalNotifySwitch(makeSwitch) {
+  const key = 'dsh.termNotify';
+  const enabled = localStorage.getItem(key) !== 'false';
+  return makeSwitch('终端 DSH 完成时推送', '此桥接服务上的所有终端会话共用', enabled, () => {
+    localStorage.setItem(key, String(!enabled));
+    const token = localStorage.getItem('bridge_token');
+    fetch('/agents/dsh/notify-pref', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: JSON.stringify({ enabled: !enabled }),
+    }).then(r => { if (!r.ok) toast('终端推送设置未同步'); }).catch(() => toast('终端推送设置未同步'));
+    render();
+  });
+}
